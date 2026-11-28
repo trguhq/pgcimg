@@ -1,0 +1,2127 @@
+/*
+ * PGCIMG - show BMP, PNG and JPEG pictures on an IBM Professional Graphics
+ * Controller (PGC) or a Matrox PG board, from MS-DOS.
+ *
+ * Copyright (c) 2026 trguhq.  MIT License: see LICENSE.
+ *
+ * Boards:
+ *   - IBM PGC and PGC-compatible Matrox boards (PG-640, PG-640A, PG-1280,
+ *     SM-640), through the PGC communication area at C6000h or C6400h;
+ *   - Matrox PG Series 1 boards running the LIB Shell (PG-641, PG-1024,
+ *     PG-1281, PG2-1281), at C600h or the segment in the PG1281
+ *     environment variable.
+ *
+ * Credits (see README.md):
+ *   - PGCBMP by John Elliott (2004) first showed BMP files on the PGC with
+ *     IMAGEW; the IMAGEW run-length packing here follows it.
+ *   - The board detection, waits and command forms follow the Matrox/PGC
+ *     driver of testglobe (trguhq), and what pgc-gremlin (trguhq) found
+ *     about the IBM PGC's hardware and firmware.
+ *   - The inflate Huffman decoding uses the method of Mark Adler's puff.c,
+ *     and the JPEG IDCT the Arai-Agui-Nakajima algorithm as arranged in the
+ *     Independent JPEG Group's jidctfst.c.
+ *
+ * Written for 16-bit DOS compilers (Turbo C/Borland C, Microsoft C,
+ * OpenWatcom) in the compact memory model: near code, far data, so the
+ * picture buffers can use all free conventional memory.  It runs on an
+ * 8088 with no FPU: there is no floating point anywhere.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <signal.h>
+#include <conio.h>
+#include <dos.h>
+
+typedef unsigned char u8;
+typedef unsigned short u16;     /* 16 bits with every DOS compiler */
+typedef unsigned long u32;
+
+#define MAXSCR 2048             /* the largest screen side handled */
+#define MAXW 16000U             /* widest picture: an RGB row fits 64 KB */
+#define MAXH 65000U
+/* BIOS timer ticks (18.2 per second) in n seconds. */
+#define SECONDS(n) ((unsigned)((n) * 182L / 10))
+
+/* ------------------------------------------------------------------ */
+/* Hardware access.  Both kinds of board are reached through a 1 KB    */
+/* window of memory at the board's segment.                            */
+/* ------------------------------------------------------------------ */
+#ifndef PEEKB                   /* (a host test harness may supply these) */
+static u8 far *win;
+#define SETWIN(seg) (win = (u8 far *)((u32)(seg) << 16))
+#define PEEKB(o)    (((volatile u8 far *)win)[o])
+#define POKEB(o, v) (((volatile u8 far *)win)[o] = (u8)(v))
+#define PEEKW(o)    (*(volatile u16 far *)(win + (o)))
+#define POKEW(o, v) (*(volatile u16 far *)(win + (o)) = (u16)(v))
+/* Low byte of the BIOS tick count at 0040:006Ch. */
+#define BIOSTICK()  (*(volatile u8 far *)0x0040006CL)
+#ifdef __TURBOC__
+#define PORT61()    inportb(0x61)
+#else
+#define PORT61()    inp(0x61)
+#endif
+#endif
+
+/* Pause for roughly 64 microseconds whatever the CPU speed: each read of
+ * port 61h (system control port B; reading it changes nothing) is an ISA
+ * bus cycle of about a microsecond.  Every wait below pauses like this
+ * between polls.  The IBM PGC's communication area is its own 8088's
+ * memory: each host access holds that 8088 off its bus until the access
+ * ends, so a fast PC polling back to back would starve the very command
+ * it is waiting for.  The LIB Shell's processor is interrupted by host
+ * accesses too. */
+static void io_pause(void)
+{
+    int i;
+    for (i = 0; i < 64; ++i)
+        (void)PORT61();
+}
+
+/* Timeouts count changes of the BIOS tick, so they work at any CPU speed
+ * and a midnight wrap is just one more tick. */
+static u8 tick_last;
+static unsigned tick_count;
+
+static void wait_start(void)
+{
+    tick_last = BIOSTICK();
+    tick_count = 0;
+}
+
+/* Pause, then report whether 'ticks' timer ticks have passed. */
+static int wait_over(unsigned ticks)
+{
+    u8 t;
+    io_pause();
+    t = BIOSTICK();
+    if (t != tick_last) {
+        tick_last = t;
+        ++tick_count;
+    }
+    return tick_count >= ticks;
+}
+
+/* What was found. */
+#define NONE     0
+#define PGC      1              /* IBM PGC or a PGC-compatible Matrox board */
+#define LIBSHELL 2              /* Matrox board running the LIB Shell */
+static int board = NONE;
+static const char *board_name = "";
+static unsigned board_seg;
+static unsigned scr_w = 640, scr_h = 480;
+static int dac8;                /* 8 bits per primary in the LUT, else 4 */
+static int dead;                /* the board stopped answering */
+static unsigned board_err;      /* last error code the board reported */
+static const char *err;         /* what went wrong, if anything */
+
+/* ------------------------------------------------------------------ */
+/* IBM PGC and PGC-compatible boards (IBM Technical Reference; Matrox  */
+/* PG-640A User's Manual).                                             */
+/*                                                                     */
+/* The communication area holds three 256-byte ring buffers: commands */
+/* to the board, read-back from it and error codes, each with a write */
+/* and read pointer.  A ring is empty when its pointers are equal and */
+/* full when the write pointer is one behind the read pointer.  The   */
+/* host owns the command write pointer and the other two read         */
+/* pointers.  Commands are sent in hex mode: an opcode byte, then     */
+/* bytes and Ints (16 bits, low byte first).                          */
+/* ------------------------------------------------------------------ */
+#define P_CMD     0x000         /* command ring */
+#define P_REPLY   0x100         /* read-back ring */
+#define P_ERR     0x200         /* error ring */
+#define P_CMD_W   0x300
+#define P_CMD_R   0x301
+#define P_REPLY_W 0x302
+#define P_REPLY_R 0x303
+#define P_ERR_W   0x304
+#define P_ERR_R   0x305
+#define P_COLD    0x306         /* cold restart flag */
+#define P_WARM    0x307         /* warm restart flag */
+#define P_ERREN   0x308         /* error reporting enable */
+#define P_TYPE    0x3F8         /* board type (below) */
+
+static unsigned pgc_w;          /* our copy of the command write pointer */
+static unsigned pgc_room;       /* command bytes known to be free */
+static unsigned pgc_limit;      /* ticks to wait for room or a reply */
+static int pgc_matrox;          /* takes Matrox's LUTX */
+static u8 pgc_erren;            /* error enable flag found at startup */
+static u8 pgc_display;          /* display shown at startup (DISPLA) */
+
+/* Read the error ring.  A board whose error ring is full stops taking
+ * commands, so every wait drains it. */
+static void pgc_errors(void)
+{
+    unsigned r = PEEKB(P_ERR_R), n;
+    for (n = 0; n < 256 && r != PEEKB(P_ERR_W); ++n) {
+        board_err = PEEKB(P_ERR + r);
+        r = (r + 1) & 255;
+        POKEB(P_ERR_R, r);
+    }
+}
+
+/* Tell the board about the bytes queued so far. */
+static void pgc_send(void)
+{
+    if (!dead)
+        POKEB(P_CMD_W, pgc_w);
+}
+
+/* Queue one command byte.  The read pointer is only polled when the
+ * ring looked full, and then until a useful amount is free, to keep host
+ * accesses (each of which stops the board's processor) few. */
+static void pgc_put(unsigned b)
+{
+    if (dead)
+        return;
+    if (pgc_room == 0) {
+        pgc_send();
+        wait_start();
+        while ((pgc_room = (PEEKB(P_CMD_R) - pgc_w - 1) & 255) < 16) {
+            pgc_errors();
+            if (wait_over(pgc_limit)) {
+                dead = 1;
+                return;
+            }
+        }
+    }
+    POKEB(P_CMD + pgc_w, b);
+    pgc_w = (pgc_w + 1) & 255;
+    --pgc_room;
+    if ((pgc_w & 63) == 0)      /* let the board start on long commands */
+        pgc_send();
+}
+
+static void pgc_int(unsigned v)
+{
+    pgc_put(v & 255);
+    pgc_put(v >> 8);
+}
+
+/* Read n read-back bytes, waiting up to 'ticks'. */
+static int pgc_read(u8 *buf, unsigned n, unsigned ticks)
+{
+    unsigned r;
+    if (dead)
+        return 0;
+    pgc_send();
+    wait_start();
+    while (n) {
+        r = PEEKB(P_REPLY_R);
+        if (r != PEEKB(P_REPLY_W)) {
+            *buf++ = PEEKB(P_REPLY + r);
+            POKEB(P_REPLY_R, (r + 1) & 255);
+            --n;
+        } else {
+            pgc_errors();
+            if (wait_over(ticks))
+                return 0;
+        }
+    }
+    return 1;
+}
+
+/* FLAGRD: the board answers only after running every earlier command. */
+static int pgc_flagrd(unsigned flag, u8 *buf, unsigned n, unsigned ticks)
+{
+    pgc_put(0x51);
+    pgc_put(flag);
+    return pgc_read(buf, n, ticks);
+}
+
+/* Wait up to 'ticks' for the board to clear a restart flag. */
+static int pgc_flag_clears(unsigned offset, unsigned ticks)
+{
+    wait_start();
+    while (PEEKB(offset) != 0)
+        if (wait_over(ticks))
+            return 0;
+    return 1;
+}
+
+/* Look for a PGC at one segment.  On failure, the bytes changed are put
+ * back, in case the memory there is something else. */
+static int pgc_try(unsigned seg)
+{
+    u8 save[9], cmds[5], b;
+    unsigned at = 0;
+    int i, restarted, sent = 0;
+
+    SETWIN(seg);
+    board_seg = seg;
+    for (i = 0; i < 9; ++i)
+        save[i] = PEEKB(P_CMD_W + i);
+    /* Shared memory must keep what is written to the error enable flag. */
+    POKEB(P_ERREN, 0);
+    if (PEEKB(P_ERREN) != 0)
+        goto absent;
+    POKEB(P_ERREN, 1);
+    if (PEEKB(P_ERREN) != 1)
+        goto absent;
+    /* A cold restart (power-up, or another program) runs the self-tests
+     * first; the board clears the flag when it is ready. */
+    if (PEEKB(P_COLD) == 1 && !pgc_flag_clears(P_COLD, SECONDS(15)))
+        goto absent;
+    /* A warm restart stops any command list or DMA left running and
+     * resets the ring pointers; on a PG-640A it also ends Self-test B,
+     * which otherwise keeps exercising the rings and ignores commands.
+     * The board clears the flag (in its vertical interrupt) when done. */
+    POKEB(P_WARM, 1);
+    restarted = pgc_flag_clears(P_WARM, SECONDS(2));
+    if (!restarted)
+        POKEB(P_WARM, save[P_WARM - P_CMD_W]);
+    /* Discard read-back and errors left by an earlier program. */
+    POKEB(P_REPLY_R, PEEKB(P_REPLY_W));
+    POKEB(P_ERR_R, PEEKB(P_ERR_W));
+    dead = 0;
+    pgc_w = PEEKB(P_CMD_W);
+    pgc_room = 0;
+    pgc_limit = SECONDS(2);
+    at = pgc_w;                 /* the five bytes about to be sent */
+    for (i = 0; i < 5; ++i)
+        cmds[i] = PEEKB(P_CMD + ((at + i) & 255));
+    sent = 1;
+    /* "CX " selects hex mode from either mode; then FLAGRD 4 must be
+     * answered.  Give a board that acknowledged the restart longer. */
+    pgc_put('C');
+    pgc_put('X');
+    pgc_put(' ');
+    if (pgc_flagrd(4, &b, 1, restarted ? SECONDS(10) : SECONDS(2))) {
+        pgc_erren = save[P_ERREN - P_CMD_W];
+        pgc_limit = SECONDS(10);
+        return 1;
+    }
+absent:
+    if (sent)
+        for (i = 0; i < 5; ++i)
+            POKEB(P_CMD + ((at + i) & 255), cmds[i]);
+    for (i = 0; i < 9; ++i)
+        POKEB(P_CMD_W + i, save[i]);
+    dead = 0;
+    return 0;
+}
+
+static int pgc_open(void)
+{
+    static const char *const names[5] = {
+        "Matrox PG-1280 (PGC)", "Matrox PG-640 (PGC)",
+        "Matrox PG-640A (PGC)", "Matrox (PGC)", "Matrox SM-640 (PGC)"
+    };
+    u8 b[8];
+    unsigned type, x1, x2, y1, y2;
+
+    if (!pgc_try(0xC600) && !pgc_try(0xC640))
+        return 0;
+    board = PGC;
+    /* The board type byte: the IBM PGC's ROM writes 3; the PG-640A
+     * manual lists Matrox's 0 (PG-1280 family), 1 (PG-640), 2 (PG-640A)
+     * and 4 (SM-640).  Only Matrox firmware answers FLAGRD 30; a board
+     * without that flag answers only the FLAGRD 4 after it. */
+    type = PEEKB(P_TYPE);
+    if (type != 3) {
+        pgc_put(0x51);
+        pgc_put(30);
+        if (pgc_flagrd(4, b, 2, SECONDS(2)))
+            pgc_matrox = 1;
+        else
+            POKEB(P_REPLY_R, PEEKB(P_REPLY_W));
+    }
+    board_name = pgc_matrox ? names[type < 5 ? type : 3]
+               : type == 3 ? "IBM PGC" : "PGC-compatible";
+    dac8 = pgc_matrox;          /* LUTX sets 8-bit LUT entries */
+    board_err = 0;
+
+    /* FLAGRD 5: the display shown now, to restore it at the end.  Then
+     * RESETF sets the viewport to the whole screen, and FLAGRD 21 reads
+     * it as x1 x2 y1 y2.  Anything odd keeps 640 x 480. */
+    if (!pgc_flagrd(5, &pgc_display, 1, pgc_limit)) {
+        dead = 1;
+        return 0;
+    }
+    pgc_put(0x04);
+    if (!pgc_flagrd(21, b, 8, pgc_limit)) {
+        dead = 1;
+        return 0;
+    }
+    x1 = b[0] | (b[1] << 8);
+    x2 = b[2] | (b[3] << 8);
+    y1 = b[4] | (b[5] << 8);
+    y2 = b[6] | (b[7] << 8);
+    if (x1 == 0 && y1 == 0 && x2 >= 639 && x2 < MAXSCR &&
+        y2 >= 479 && y2 < MAXSCR) {
+        scr_w = x2 + 1;
+        scr_h = y2 + 1;
+    }
+    pgc_put(0xED);              /* LUTSAV: keep the LUT for the end */
+    pgc_send();
+    return !dead;
+}
+
+/* 256 palette entries, 8 bits a primary.  LUTX (E6h) keeps all 8 bits
+ * on a Matrox board; the IBM PGC's LUT (EEh) takes 4 bits a primary. */
+static void pgc_lut(const u8 *pal)
+{
+    unsigned i;
+    for (i = 0; i < 256; ++i, pal += 3) {
+        if (pgc_matrox) {
+            pgc_put(0xE6);
+            pgc_put(i);
+            pgc_put(pal[0]);
+            pgc_put(pal[1]);
+            pgc_put(pal[2]);
+        } else {
+            pgc_put(0xEE);
+            pgc_put(i);
+            pgc_put(pal[0] >> 4);
+            pgc_put(pal[1] >> 4);
+            pgc_put(pal[2] >> 4);
+        }
+    }
+    pgc_send();
+}
+
+/* IMAGEW line x1 x2 data: one row, lines counted up from the bottom.
+ * Hex mode packs the pixels in packets: a byte n < 80h then one colour
+ * for n+1 pixels, or a byte 80h+n then n+1 colours. */
+static void pgc_row(unsigned y, unsigned x, const u8 *p, unsigned n)
+{
+    unsigned i = 0, j, run;
+    pgc_put(0xD9);
+    pgc_int(scr_h - 1 - y);
+    pgc_int(x);
+    pgc_int(x + n - 1);
+    while (i < n) {
+        for (run = 1; i + run < n && run < 128 && p[i + run] == p[i]; ++run)
+            ;
+        if (run >= 3) {         /* a run of one colour */
+            pgc_put(run - 1);
+            pgc_put(p[i]);
+            i += run;
+            continue;
+        }
+        /* different colours, up to where a run of three starts */
+        j = i;
+        do
+            ++j;
+        while (j < n && j - i < 128 &&
+               !(j + 2 < n && p[j] == p[j + 1] && p[j] == p[j + 2]));
+        pgc_put(0x80 + (j - i - 1));
+        while (i < j)
+            pgc_put(p[i++]);
+    }
+    pgc_send();
+}
+
+static void pgc_close(void)
+{
+    u8 b;
+    if (!dead) {
+        /* Wait for the picture to be drawn, collecting any errors. */
+        if (!pgc_flagrd(4, &b, 1, pgc_limit))
+            dead = 1;
+        pgc_put(0xEC);          /* LUTINT 255: the LUT saved by LUTSAV */
+        pgc_put(255);
+        pgc_put(0xD0);          /* DISPLA: the display shown at startup */
+        pgc_put(pgc_display);
+        pgc_put('C');           /* back to ASCII commands */
+        pgc_put('A');
+        pgc_put(' ');
+        pgc_send();
+        wait_start();
+        while (!dead && PEEKB(P_CMD_R) != pgc_w && !wait_over(SECONDS(2)))
+            pgc_errors();
+    }
+    POKEB(P_ERREN, pgc_erren);
+}
+
+/* ------------------------------------------------------------------ */
+/* Matrox PG Series 1 boards running the LIB Shell (LIB Shell Command  */
+/* Reference; Matrox's C binding source).  The LIB Shell runs on the   */
+/* board's TMS34010 graphics processor (GSP).  The window starts like  */
+/* the PGC's communication area; the GSP's host interface follows.     */
+/* Commands and replies are 16-bit words through 4096-word FIFOs.      */
+/* ------------------------------------------------------------------ */
+#define L_ADRL   0x318          /* GSP address, low and high word */
+#define L_ADRH   0x31A
+#define L_DATA   0x31C          /* GSP memory at that address */
+#define L_CTRL   0x31E          /* host control: bit 15 halts the GSP */
+#define L_FIFO   0x320          /* write: command FIFO; read: replies */
+#define L_CLEAR  0x3A4          /* status clear (byte) */
+#define L_ERROR  0x3B0          /* error register (byte) */
+#define L_WCOUNT 0x00180000L    /* GSP addresses: command FIFO count, */
+#define L_RCOUNT 0x00180010L    /* reply FIFO count, */
+#define L_STATUS 0x00180020L    /* status: bit 9 = an error is waiting */
+#define L_WORDS  4096
+
+static unsigned ls_room;        /* command FIFO words known to be free */
+static u16 ls_saved[768];       /* the LUT found at startup */
+static u16 ls_old_lut, ls_old_mask;
+static int ls_have_lut, ls_have_mask;
+
+static void ls_addr(u32 a)
+{
+    POKEW(L_ADRL, (u16)a);
+    POKEW(L_ADRH, (u16)(a >> 16));
+}
+
+/* A GSP word through the host interface; Matrox reads it three times
+ * so that the value is settled. */
+static u16 ls_gsp(u32 a)
+{
+    ls_addr(a);
+    (void)PEEKW(L_DATA);
+    (void)PEEKW(L_DATA);
+    return PEEKW(L_DATA);
+}
+
+/* Read and acknowledge a waiting error.  The shell stops working while
+ * it holds an unread error, so every wait services it. */
+static void ls_errors(void)
+{
+    if (ls_gsp(L_STATUS) & 0x200) {
+        board_err = PEEKB(L_ERROR);
+        POKEB(L_CLEAR, 0xBF);
+    }
+}
+
+static void ls_word(unsigned w)
+{
+    unsigned used;
+    if (dead)
+        return;
+    if (ls_room == 0) {
+        wait_start();
+        for (;;) {
+            used = ls_gsp(L_WCOUNT);
+            if (used < L_WORDS) {
+                ls_room = L_WORDS - used;
+                break;
+            }
+            ls_errors();
+            if (wait_over(SECONDS(10))) {
+                dead = 1;
+                return;
+            }
+        }
+    }
+    POKEW(L_FIFO, w);
+    --ls_room;
+}
+
+static int ls_read(u16 *buf, unsigned n)
+{
+    if (dead)
+        return 0;
+    while (n) {
+        wait_start();
+        while (ls_gsp(L_RCOUNT) == 0) {
+            ls_errors();
+            if (wait_over(SECONDS(10))) {
+                dead = 1;
+                return 0;
+            }
+        }
+        *buf++ = PEEKW(L_FIFO);
+        --n;
+    }
+    return 1;
+}
+
+/* LSINQ: a count word, then that many words.  Returns 0 when the shell
+ * does not know the index (no words). */
+static int ls_inq(unsigned code, u16 *val)
+{
+    u16 n, w;
+    ls_word(0x0130);
+    ls_word(code);
+    if (!ls_read(&n, 1))
+        return 0;
+    if (n > 16) {               /* not a sensible reply */
+        dead = 1;
+        return 0;
+    }
+    if (n == 0)
+        return 0;
+    while (n--) {
+        if (!ls_read(&w, 1))
+            return 0;
+        *val = w;
+    }
+    return 1;
+}
+
+/* Halt the GSP and check that two of its registers (CONVSP, CONVDP)
+ * keep test patterns, as Matrox's lsinit does.  On a board without
+ * them, such as an IBM PGC, 318h-31Fh is plain shared memory: the test
+ * fails and the bytes are put back. */
+static int ls_probe(void)
+{
+    u16 a = PEEKW(L_ADRL), b = PEEKW(L_ADRH), d = PEEKW(L_DATA);
+    u16 c = PEEKW(L_CTRL), s1, s2, r1, r2;
+
+    POKEW(L_CTRL, c | 0x8000);
+    ls_addr(0xC0000130L);
+    s1 = PEEKW(L_DATA);
+    POKEW(L_DATA, 0x5A5A);
+    ls_addr(0xC0000140L);
+    s2 = PEEKW(L_DATA);
+    POKEW(L_DATA, 0xA5A5);
+    ls_addr(0xC0000130L);
+    r1 = PEEKW(L_DATA);
+    ls_addr(0xC0000140L);
+    r2 = PEEKW(L_DATA);
+    ls_addr(0xC0000130L);
+    POKEW(L_DATA, s1);
+    ls_addr(0xC0000140L);
+    POKEW(L_DATA, s2);
+    POKEW(L_CTRL, c);
+    if (r1 == 0x5A5A && r2 == 0xA5A5)
+        return 1;
+    POKEW(L_ADRL, a);
+    POKEW(L_ADRH, b);
+    POKEW(L_DATA, d);
+    POKEW(L_CTRL, c);
+    return 0;
+}
+
+/* The board's segment: C600h, or the first one in PG1281 (for example
+ * "set PG1281=0xCE00"), as in Matrox's binding.  0 if PG1281 is bad. */
+static unsigned ls_segment(void)
+{
+    static const u16 ok[10] = { 0xC600, 0xCA00, 0xCE00, 0xD200, 0xD400,
+                                0xD600, 0xDE00, 0xE200, 0xE400, 0xF600 };
+    const char *s = getenv("PG1281");
+    char *end;
+    u32 v;
+    int i;
+    if (s == NULL)
+        return 0xC600;
+    while (*s == ' ' || *s == ',' || *s == ';' || *s == '+')
+        ++s;
+    v = strtoul(s, &end, 16);
+    for (i = 0; i < 10; ++i)
+        if (end != s && (v == ok[i] || v == ok[i] + 0x40U))
+            return (unsigned)v;
+    return 0;
+}
+
+static int ls_open(void)
+{
+    u16 sys[10];
+    unsigned seg = ls_segment(), n;
+
+    if (seg == 0)
+        return 0;
+    SETWIN(seg);
+    board_seg = seg;
+    if (!ls_probe())
+        return 0;
+    board = LIBSHELL;
+    board_name = "Matrox PG Series 1 (LIB Shell)";
+    dead = 0;
+    ls_room = 0;
+    /* Discard replies and errors left by an earlier program. */
+    for (n = 0; n < 32768U; ++n) {
+        ls_errors();
+        if (ls_gsp(L_RCOUNT) == 0)
+            break;
+        (void)PEEKW(L_FIFO);
+    }
+    board_err = 0;
+    /* LSINQSYS: visible width and height, colours shown at once, then
+     * the number of LUTs (high byte) and the DAC's bits (low byte). */
+    ls_word(0x012F);
+    if (!ls_read(sys, 10)) {
+        err = "the LIB Shell board does not answer: is the LIB Shell loaded?";
+        return 0;
+    }
+    if (sys[2] < 256 || sys[0] < 640 || sys[0] > MAXSCR ||
+        sys[1] < 480 || sys[1] > MAXSCR) {
+        err = "the LIB Shell board is not in a 256-colour mode";
+        dead = 1;               /* (sends nothing more) */
+        return 0;
+    }
+    scr_w = sys[0];
+    scr_h = sys[1];
+    dac8 = (sys[3] & 0xFF) >= 8;
+    /* Keep the LUT label (78), plane mask (88) and the LUT itself. */
+    ls_have_lut = ls_inq(78, &ls_old_lut);
+    ls_have_mask = ls_inq(88, &ls_old_mask) && ls_old_mask < 256;
+    ls_word(0x0034);            /* LSLUTRD 0 0 256 */
+    ls_word(0);
+    ls_word(0);
+    ls_word(256);
+    if (!ls_read(ls_saved, 768))
+        return 0;
+    return !dead;
+}
+
+static void ls_lut(const u8 *pal)
+{
+    unsigned i;
+    ls_word(0x0033);            /* LSLUTMD 0 0 256 r g b ... */
+    ls_word(0);
+    ls_word(0);
+    ls_word(256);
+    for (i = 0; i < 768; ++i)
+        ls_word(pal[i]);
+}
+
+/* Select that LUT and plain drawing on the screen, then clear it. */
+static void ls_start(unsigned bg)
+{
+    static const u16 cmd[] = {
+        0x0032, 0, 0,           /* LSLUTSL: LUT 0 shown */
+        0x0125, 0, 0xFF,        /* LSLUTPM: all planes shown */
+        0x0129, 0xFFFF,         /* LSSBM -1: draw on the screen */
+        0x0137, 0xFFFF,         /* LSSCLPL -1: no clipping planes */
+        0x0048, 0, 0,           /* SCSORG 0 0: screen origin */
+        0x001B, 0,              /* KRHWSBOP 0: replace */
+        0x001C, 0xFF,           /* KRHWSMSK: all planes written */
+        0x0018, 0               /* KRHWSTDEF 0: no transparency */
+    };
+    unsigned i;
+    for (i = 0; i < sizeof cmd / sizeof cmd[0]; ++i)
+        ls_word(cmd[i]);
+    ls_word(0x0023);            /* KRHWCCLR: clear to the background */
+    ls_word(bg);
+}
+
+/* LSWRRST left top right bottom: rows top to bottom, two pixels a word,
+ * the first in the low byte. */
+static void ls_row(unsigned y, unsigned x, const u8 *p, unsigned n)
+{
+    unsigned i;
+    ls_word(0x001F);
+    ls_word(x);
+    ls_word(y);
+    ls_word(x + n - 1);
+    ls_word(y);
+    for (i = 0; i + 1 < n; i += 2)
+        ls_word(p[i] | (p[i + 1] << 8));
+    if (i < n)
+        ls_word(p[i]);
+}
+
+static void ls_close(void)
+{
+    unsigned i;
+    if (!dead) {
+        ls_word(0x0033);        /* the LUT found at startup */
+        ls_word(0);
+        ls_word(0);
+        ls_word(256);
+        for (i = 0; i < 768; ++i)
+            ls_word(ls_saved[i]);
+        if (ls_have_lut) {
+            ls_word(0x0032);
+            ls_word(ls_old_lut);
+            ls_word(0);
+        }
+        if (ls_have_mask) {
+            ls_word(0x0125);
+            ls_word(0);
+            ls_word(ls_old_mask);
+        }
+        ls_word(0x0124);        /* LSEMULEN 1: back to adapter emulation */
+        ls_word(1);
+        wait_start();
+        while (!dead && ls_gsp(L_WCOUNT) != 0 && !wait_over(SECONDS(2)))
+            ;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Either board.                                                       */
+/* ------------------------------------------------------------------ */
+static int board_open(void)
+{
+    /* The LIB Shell test goes first: it touches only 318h-31Fh, which
+     * a PGC does not use, while the PGC test sends commands. */
+    if (ls_open())
+        return 1;
+    if (board == NONE && pgc_open())
+        return 1;
+    return 0;
+}
+
+/* Load the LUT, clear the screen to colour bg and show it. */
+static void board_start(const u8 *pal, unsigned bg)
+{
+    if (board == PGC) {
+        pgc_lut(pal);
+        pgc_put(0x0F);          /* CLEARS */
+        pgc_put(bg);
+        pgc_put(0xD0);          /* DISPLA 0: show the PGC's picture */
+        pgc_put(0);
+        pgc_send();
+    } else {
+        ls_lut(pal);
+        ls_start(bg);
+    }
+}
+
+/* n pixels at x, y (y counts down from the top of the screen). */
+static void board_row(unsigned y, unsigned x, const u8 *p, unsigned n)
+{
+    if (board == PGC)
+        pgc_row(y, x, p, n);
+    else
+        ls_row(y, x, p, n);
+}
+
+static void board_close(void)
+{
+    if (board == PGC)
+        pgc_close();
+    else if (board == LIBSHELL)
+        ls_close();
+}
+
+/* ------------------------------------------------------------------ */
+/* From picture rows to screen rows: scaling, colour mapping and       */
+/* dithering.                                                          */
+/* ------------------------------------------------------------------ */
+#define FMT_INDEX 0             /* rows of palette indices */
+#define FMT_GRAY  1             /* rows of grey levels */
+#define FMT_RGB   2             /* rows of R, G, B bytes */
+
+static int fmt;                 /* what the decoder delivers */
+static unsigned img_w, img_h;
+static const char *img_type = "";
+static u8 pal[768];             /* the LUT: the picture's palette, */
+                                /* a grey ramp or a colour cube */
+static int opt_crop, opt_gray, opt_nodither, opt_verbose;
+static int stop;                /* stop decoding: done, error or abort */
+static volatile int quit;       /* the user pressed Esc or Ctrl-C */
+static int shown;               /* the board is showing the picture */
+
+static int mode;                /* how rows are mapped (below) */
+#define MAP_INDEX 0             /* copy the palette indices */
+#define MAP_GRAY  1             /* dither to a grey ramp */
+#define MAP_CUBE  2             /* dither to a 6x6x6 colour cube */
+
+/* Scaling: a picture larger than the screen is shrunk to fit (unless
+ * -c), keeping its shape, by picking pixels ('nearest neighbour').  The
+ * scaled picture is s_num / s_den times the original; out_w x out_h of
+ * it, starting skip_x, skip_y in, is shown at out_x, out_y. */
+static u32 s_num = 1, s_den = 1;
+static unsigned out_x, out_y, out_w, out_h, skip_x, skip_y;
+static u16 xmap[MAXSCR];        /* source byte offset of each column */
+static u8 line[MAXSCR];         /* the screen row being built */
+
+/* Ordered dithering: quantize each 0-255 value to a level, plus one
+ * when its remainder ('frac', 0-63) beats the 8x8 Bayer threshold of
+ * the pixel's screen position. */
+static u8 lvl[256], frac[256];
+static const u8 bayer[64] = {
+     0, 32,  8, 40,  2, 34, 10, 42,  48, 16, 56, 24, 50, 18, 58, 26,
+    12, 44,  4, 36, 14, 46,  6, 38,  60, 28, 52, 20, 62, 30, 54, 22,
+     3, 35, 11, 43,  1, 33,  9, 41,  51, 19, 59, 27, 49, 17, 57, 25,
+    15, 47,  7, 39, 13, 45,  5, 37,  63, 31, 55, 23, 61, 29, 53, 21
+};
+static const u8 nodither[8] = { 31, 31, 31, 31, 31, 31, 31, 31 };
+
+/* 'levels' evenly spaced levels: 6, 16 or 256 (255 / (levels-1) is
+ * then a whole number). */
+static void make_levels(unsigned levels)
+{
+    unsigned v, step = 255 / (levels - 1);
+    for (v = 0; v < 256; ++v) {
+        lvl[v] = (u8)(v / step);
+        frac[v] = (u8)((v % step) * 64 / step);
+    }
+}
+
+static unsigned luma(const u8 *p)
+{
+    return (p[0] * 77U + p[1] * 150U + p[2] * 29U) >> 8;
+}
+
+static void check_keys(void)
+{
+    int c;
+    while (kbhit()) {
+        c = getch();
+        if (c == 27 || c == 3)
+            quit = 1;
+        else if (c == 0 || c == 0xE0)
+            (void)getch();
+    }
+    if (quit)
+        stop = 1;
+}
+
+static int fail(const char *msg)
+{
+    if (err == NULL)
+        err = msg;
+    stop = 1;
+    return 0;
+}
+
+/* Called by each decoder once img_w, img_h, fmt (and pal for indexed
+ * pictures) are known: find the board, set the LUT and the scaling. */
+static int begin(void)
+{
+    unsigned i, v, bg = 0, best = 999, levels, bytes;
+    u32 sw, sh;
+
+    if (!board_open())
+        return fail(board == NONE ? "no board found" : "the board does not answer");
+    if (fmt == FMT_INDEX) {
+        mode = MAP_INDEX;
+        for (i = 0; i < 256; ++i) {
+            u8 *p = pal + 3 * i;
+            if (opt_gray)
+                p[0] = p[1] = p[2] = (u8)luma(p);
+            v = (unsigned)p[0] + p[1] + p[2];
+            if (v < best) {     /* the darkest colour is the background */
+                best = v;
+                bg = i;
+            }
+        }
+    } else if (fmt == FMT_GRAY || opt_gray) {
+        /* 256 greys with an 8-bit LUT; the IBM PGC has 16 */
+        mode = MAP_GRAY;
+        levels = dac8 ? 256 : 16;
+        make_levels(levels);
+        for (i = 0; i < 768; ++i)
+            pal[i] = i / 3 < levels ? (u8)(i / 3 * (255 / (levels - 1))) : 0;
+    } else {
+        /* 6 levels a primary: 0, 51, ... 255, exact even with 4 bits */
+        mode = MAP_CUBE;
+        make_levels(6);
+        for (i = 0; i < 216; ++i) {
+            pal[3 * i] = (u8)(i / 36 * 51);
+            pal[3 * i + 1] = (u8)(i / 6 % 6 * 51);
+            pal[3 * i + 2] = (u8)(i % 6 * 51);
+        }
+        memset(pal + 3 * 216, 0, 3 * 40);
+    }
+
+    if (!opt_crop && (img_w > scr_w || img_h > scr_h)) {
+        if ((u32)img_w * scr_h > (u32)img_h * scr_w) {
+            s_num = scr_w;
+            s_den = img_w;
+        } else {
+            s_num = scr_h;
+            s_den = img_h;
+        }
+    }
+    sw = (u32)img_w * s_num / s_den;
+    sh = (u32)img_h * s_num / s_den;
+    if (sw == 0)
+        sw = 1;
+    if (sh == 0)
+        sh = 1;
+    out_w = sw < scr_w ? (unsigned)sw : scr_w;
+    out_h = sh < scr_h ? (unsigned)sh : scr_h;
+    skip_x = (unsigned)((sw - out_w) / 2);
+    skip_y = (unsigned)((sh - out_h) / 2);
+    out_x = (scr_w - out_w) / 2;
+    out_y = (scr_h - out_h) / 2;
+    bytes = fmt == FMT_RGB ? 3 : 1;
+    for (i = 0; i < out_w; ++i)
+        xmap[i] = (u16)((u32)(i + skip_x) * s_den / s_num * bytes);
+
+    board_start(pal, bg);
+    if (dead)
+        return fail("the board does not answer");
+    shown = 1;
+    return 1;
+}
+
+/* The first scaled row that picture row y becomes. */
+static u32 scaled(u32 y)
+{
+    return (y * s_num + s_den - 1) / s_den;
+}
+
+/* Whether picture row y appears on the screen (decoders skip work on
+ * rows that do not). */
+static int row_needed(unsigned y)
+{
+    u32 d = scaled(y), e = scaled((u32)y + 1);
+    return d < e && e > skip_y && d < (u32)skip_y + out_h;
+}
+
+/* Map one picture row to screen row sy, into line[]. */
+static void map_row(const u8 *src, unsigned sy)
+{
+    const u8 *t = opt_nodither ? nodither : bayer + ((sy & 7) << 3);
+    const u8 *p;
+    unsigned x, d, v, r, g, b;
+
+    if (mode == MAP_INDEX) {
+        for (x = 0; x < out_w; ++x)
+            line[x] = src[xmap[x]];
+    } else if (mode == MAP_GRAY) {
+        for (x = 0; x < out_w; ++x) {
+            p = src + xmap[x];
+            v = fmt == FMT_RGB ? luma(p) : *p;
+            line[x] = (u8)(lvl[v] + (frac[v] > t[(out_x + x) & 7]));
+        }
+    } else {
+        for (x = 0; x < out_w; ++x) {
+            p = src + xmap[x];
+            d = t[(out_x + x) & 7];
+            r = lvl[p[0]] + (frac[p[0]] > d);
+            g = lvl[p[1]] + (frac[p[1]] > d);
+            b = lvl[p[2]] + (frac[p[2]] > d);
+            line[x] = (u8)(r * 36 + g * 6 + b);
+        }
+    }
+}
+
+/* Picture row y (in the decoder's format) goes to the screen rows it
+ * covers, if any. */
+static void put_row(unsigned y, const u8 *src)
+{
+    u32 d = scaled(y), e = scaled((u32)y + 1);
+    if (d < skip_y)
+        d = skip_y;
+    if (e > (u32)skip_y + out_h)
+        e = (u32)skip_y + out_h;
+    for (; d < e && !dead; ++d) {
+        unsigned sy = out_y + (unsigned)(d - skip_y);
+        map_row(src, sy);
+        board_row(sy, out_x, line, out_w);
+    }
+    if (dead)
+        fail("the board stopped answering");
+}
+
+/* ------------------------------------------------------------------ */
+/* File input.                                                         */
+/* ------------------------------------------------------------------ */
+static FILE *fp;
+static int at_eof;
+
+static unsigned get8(void)
+{
+    int c = getc(fp);
+    if (c == EOF) {
+        at_eof = 1;
+        return 0;
+    }
+    return (unsigned)c;
+}
+
+static unsigned get16le(void)
+{
+    unsigned a = get8();
+    return a | (get8() << 8);
+}
+
+static unsigned get16be(void)
+{
+    unsigned a = get8();
+    return (a << 8) | get8();
+}
+
+static u32 get32le(void)
+{
+    u32 a = get16le();
+    return a | ((u32)get16le() << 16);
+}
+
+static u32 get32be(void)
+{
+    u32 a = get16be();
+    return (a << 16) | get16be();
+}
+
+static void skip(u32 n)
+{
+    if (n)
+        fseek(fp, (long)n, SEEK_CUR);
+}
+
+/* A row buffer of n bytes from the far heap; NULL if n is too big. */
+static u8 *alloc(u32 n)
+{
+    u8 *p = n < 65000L ? (u8 *)malloc((unsigned)n) : NULL;
+    if (p == NULL)
+        fail("not enough memory");
+    return p;
+}
+
+static u8 *rowbuf;              /* one decoded picture row */
+
+/* ------------------------------------------------------------------ */
+/* BMP: Windows and OS/2 bitmaps, 1, 4, 8, 16, 24 and 32 bits a pixel, */
+/* uncompressed (or bit fields for 16 and 32 bits).                    */
+/* ------------------------------------------------------------------ */
+static u32 bmask[3];
+static unsigned bshift[3], bbits[3];
+
+/* Field c of a 16- or 32-bit pixel, scaled to 0-255. */
+static unsigned bfield(u32 pix, int c)
+{
+    unsigned b = bbits[c];
+    u32 v = (pix & bmask[c]) >> bshift[c];
+    if (b == 0)
+        return 0;
+    if (b >= 8)
+        return (unsigned)(v >> (b - 8));
+    v <<= 8 - b;
+    return (unsigned)(v | (v >> b));
+}
+
+static void load_bmp(void)
+{
+    u32 off, hsize, comp = 0, ncol = 0, w, h, stride, used, pix;
+    unsigned bpp, i, x, y, n, mask, shift, c;
+    int top_down = 0, os2;
+    u8 *d;
+
+    skip(10);                   /* "BM", file size, reserved */
+    off = get32le();
+    hsize = get32le();
+    os2 = hsize == 12;
+    if (os2) {                  /* OS/2 1.x header */
+        w = get16le();
+        h = get16le();
+        get16le();
+        bpp = get16le();
+    } else if (hsize >= 40) {
+        w = get32le();
+        h = get32le();
+        get16le();
+        bpp = get16le();
+        comp = get32le();
+        skip(12);
+        ncol = get32le();
+        skip(4);
+        if (h & 0x80000000UL) { /* negative: rows stored top to bottom */
+            h = (~h + 1) & 0xFFFFFFFFUL;
+            top_down = 1;
+        }
+    } else {
+        fail("unsupported BMP header");
+        return;
+    }
+    img_type = "BMP";
+    img_w = (unsigned)w;
+    img_h = (unsigned)h;
+    if (at_eof || w == 0 || h == 0 || w > MAXW || h > MAXH) {
+        fail(at_eof ? "file too short" : "unsupported picture size");
+        return;
+    }
+    if (!(bpp == 1 || bpp == 4 || bpp == 8 || bpp == 16 || bpp == 24 ||
+          bpp == 32) || !(comp == 0 || (comp == 3 && (bpp == 16 || bpp == 32)))) {
+        fail("unsupported BMP format (compressed?)");
+        return;
+    }
+    /* Bit fields: from the file, or the defaults (5-5-5 or 8-8-8). */
+    if (comp == 3)
+        for (c = 0; c < 3; ++c)
+            bmask[c] = get32le();
+    else if (bpp == 16) {
+        bmask[0] = 0x7C00;
+        bmask[1] = 0x03E0;
+        bmask[2] = 0x001F;
+    } else {
+        bmask[0] = 0xFF0000L;
+        bmask[1] = 0xFF00;
+        bmask[2] = 0xFF;
+    }
+    for (c = 0; c < 3; ++c) {
+        bshift[c] = bbits[c] = 0;
+        if (bmask[c])
+            while (!(bmask[c] >> bshift[c] & 1))
+                ++bshift[c];
+        while (bshift[c] + bbits[c] < 32 && (bmask[c] >> (bshift[c] + bbits[c]) & 1))
+            ++bbits[c];
+    }
+    /* The palette follows the header: B, G, R (and a pad byte). */
+    if (bpp <= 8) {
+        fseek(fp, 14 + (long)hsize, SEEK_SET);
+        n = ncol && ncol < (1U << bpp) ? (unsigned)ncol : 1U << bpp;
+        memset(pal, 0, sizeof pal);
+        for (i = 0; i < n; ++i) {
+            pal[3 * i + 2] = (u8)get8();
+            pal[3 * i + 1] = (u8)get8();
+            pal[3 * i] = (u8)get8();
+            if (!os2)
+                get8();
+        }
+    }
+    fmt = bpp <= 8 ? FMT_INDEX : FMT_RGB;
+    rowbuf = alloc(fmt == FMT_RGB ? 3 * w : w);
+    if (rowbuf == NULL || !begin())
+        return;
+
+    fseek(fp, (long)off, SEEK_SET);
+    stride = (w * bpp + 31) / 32 * 4;
+    used = (w * bpp + 7) / 8;
+    mask = (1 << bpp) - 1;
+    for (i = 0; i < img_h && !stop; ++i) {
+        y = top_down ? i : img_h - 1 - i;
+        check_keys();
+        if (!row_needed(y)) {
+            skip(stride);
+            continue;
+        }
+        d = rowbuf;
+        if (bpp <= 8) {         /* unpack, leftmost pixel in the high bits */
+            for (x = 0, shift = 0, c = 0; x < img_w; ++x) {
+                if (shift == 0) {
+                    c = get8();
+                    shift = 8;
+                }
+                shift -= bpp;
+                *d++ = (u8)((c >> shift) & mask);
+            }
+        } else if (bpp == 24) {
+            for (x = 0; x < img_w; ++x, d += 3) {
+                d[2] = (u8)get8();
+                d[1] = (u8)get8();
+                d[0] = (u8)get8();
+            }
+        } else {
+            for (x = 0; x < img_w; ++x, d += 3) {
+                pix = bpp == 16 ? get16le() : get32le();
+                d[0] = (u8)bfield(pix, 0);
+                d[1] = (u8)bfield(pix, 1);
+                d[2] = (u8)bfield(pix, 2);
+            }
+        }
+        skip(stride - used);
+        if (at_eof)
+            fail("file too short");
+        put_row(y, rowbuf);
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Canonical Huffman codes, for both inflate and JPEG.  Decoding goes  */
+/* a bit at a time as in Mark Adler's puff.c: count[len] codes have    */
+/* each length, and the symbols are listed in code order.              */
+/* ------------------------------------------------------------------ */
+struct huff {
+    u16 count[17];
+    u16 sym[288];
+};
+static struct huff ht[8];       /* inflate: 0 and 1; JPEG: DC 0-3, AC 4-7 */
+
+static unsigned zbit(void);
+static unsigned jbit(void);
+
+/* The next symbol, or -1 for an invalid code. */
+static int huff_decode(const struct huff *h, int jpeg)
+{
+    unsigned code = 0, first = 0, index = 0, len, n;
+    for (len = 1; len <= 16; ++len) {
+        code |= jpeg ? jbit() : zbit();
+        n = h->count[len];
+        if (code >= first && code - first < n)
+            return h->sym[index + code - first];
+        index += n;
+        first = (first + n) << 1;
+        code <<= 1;
+    }
+    return -1;
+}
+
+/* Build a code from n code lengths (inflate's form). */
+static void huff_build(struct huff *h, const u8 *len, unsigned n)
+{
+    u16 offs[17];
+    unsigned i;
+    memset(h->count, 0, sizeof h->count);
+    for (i = 0; i < n; ++i)
+        h->count[len[i]]++;
+    h->count[0] = 0;
+    offs[1] = 0;
+    for (i = 1; i < 16; ++i)
+        offs[i + 1] = offs[i] + h->count[i];
+    for (i = 0; i < n; ++i)
+        if (len[i])
+            h->sym[offs[len[i]]++] = (u16)i;
+}
+
+/* ------------------------------------------------------------------ */
+/* PNG: all colour types and bit depths, not interlaced.  The zlib     */
+/* stream in the IDAT chunks is inflated (RFC 1950/1951) a byte at a   */
+/* time into the row assembler, through a 32 KB window.               */
+/* ------------------------------------------------------------------ */
+static u8 *zwin;                /* the last 32 KB of output */
+static unsigned zpos;
+static unsigned zbuf, zcnt;     /* bits not yet used */
+static u32 idat_left;           /* bytes left in this IDAT chunk */
+static unsigned ctype, depth;   /* PNG colour type and bit depth */
+static unsigned prb, pbpp;      /* row bytes, bytes per pixel (>= 1) */
+static unsigned ppos, pfilt, py;
+static u8 *pcur, *pprev;        /* this row and the one before */
+
+/* The next byte of compressed data, across IDAT chunks. */
+static unsigned zbyte(void)
+{
+    while (idat_left == 0) {
+        skip(4);                /* CRC */
+        idat_left = get32be();
+        if (get32be() != 0x49444154L || at_eof) {     /* "IDAT" */
+            fail("PNG data ends early");
+            idat_left = 0;
+            return 0;
+        }
+    }
+    --idat_left;
+    return get8();
+}
+
+static unsigned zbit(void)
+{
+    unsigned b;
+    if (zcnt == 0) {
+        zbuf = zbyte();
+        zcnt = 8;
+    }
+    b = zbuf & 1;
+    zbuf >>= 1;
+    --zcnt;
+    return b;
+}
+
+static unsigned zbits(unsigned n)
+{
+    unsigned v = 0, i;
+    for (i = 0; i < n; ++i)
+        v |= zbit() << i;
+    return v;
+}
+
+static unsigned paeth(unsigned a, unsigned b, unsigned c)
+{
+    int pa = (int)b - (int)c, pb = (int)a - (int)c, pc = pa + pb;
+    if (pa < 0) pa = -pa;
+    if (pb < 0) pb = -pb;
+    if (pc < 0) pc = -pc;
+    return pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+}
+
+/* a * b / 255, rounded: for blending with alpha (onto black). */
+static unsigned mul255(unsigned a, unsigned b)
+{
+    unsigned t = a * b + 128;
+    return (t + (t >> 8)) >> 8;
+}
+
+/* Undo the row's filter (PNG specification, section 9). */
+static void png_unfilter(void)
+{
+    u8 *c = pcur, *p = pprev;
+    unsigned i, n = prb, b = pbpp;
+    switch (pfilt) {
+    case 0:
+        break;
+    case 1:                     /* Sub */
+        for (i = b; i < n; ++i)
+            c[i] += c[i - b];
+        break;
+    case 2:                     /* Up */
+        for (i = 0; i < n; ++i)
+            c[i] += p[i];
+        break;
+    case 3:                     /* Average */
+        for (i = 0; i < b; ++i)
+            c[i] += p[i] >> 1;
+        for (; i < n; ++i)
+            c[i] += (c[i - b] + p[i]) >> 1;
+        break;
+    case 4:                     /* Paeth */
+        for (i = 0; i < b; ++i)
+            c[i] += p[i];
+        for (; i < n; ++i)
+            c[i] += paeth(c[i - b], p[i], p[i - b]);
+        break;
+    default:
+        fail("bad PNG data");
+    }
+}
+
+/* Convert an unfiltered row to the delivered format.  16-bit samples
+ * keep their high byte; alpha blends onto black. */
+static void png_convert(const u8 *s, u8 *d)
+{
+    unsigned x, st = depth == 16 ? 2 : 1, shift = 0, mask, mul, c = 0;
+    switch (ctype) {
+    case 0:                     /* grey */
+    case 3:                     /* palette */
+        if (depth >= 8) {
+            for (x = 0; x < img_w; ++x)
+                d[x] = s[x * st];
+            break;
+        }
+        mask = (1 << depth) - 1;
+        mul = ctype == 0 ? 255 / mask : 1;
+        for (x = 0; x < img_w; ++x) {
+            if (shift == 0) {
+                c = *s++;
+                shift = 8;
+            }
+            shift -= depth;
+            d[x] = (u8)(((c >> shift) & mask) * mul);
+        }
+        break;
+    case 4:                     /* grey and alpha */
+        for (x = 0; x < img_w; ++x)
+            d[x] = (u8)mul255(s[2 * x * st], s[(2 * x + 1) * st]);
+        break;
+    case 2:                     /* RGB */
+        for (x = 0; x < 3 * img_w; ++x)
+            d[x] = s[x * st];
+        break;
+    case 6:                     /* RGB and alpha */
+        for (x = 0; x < img_w; ++x, d += 3) {
+            c = s[(4 * x + 3) * st];
+            d[0] = (u8)mul255(s[4 * x * st], c);
+            d[1] = (u8)mul255(s[(4 * x + 1) * st], c);
+            d[2] = (u8)mul255(s[(4 * x + 2) * st], c);
+        }
+        break;
+    }
+}
+
+/* Each inflated byte: a filter type byte, then prb bytes of row. */
+static void png_byte(unsigned b)
+{
+    u8 *t;
+    if (ppos == 0)
+        pfilt = b;
+    else
+        pcur[ppos - 1] = (u8)b;
+    if (ppos++ < prb)
+        return;
+    ppos = 0;
+    png_unfilter();
+    check_keys();
+    if (!stop && row_needed(py)) {
+        png_convert(pcur, rowbuf);
+        put_row(py, rowbuf);
+    }
+    t = pcur;                   /* this row is the next one's "previous" */
+    pcur = pprev;
+    pprev = t;
+    if (++py >= img_h)
+        stop = 1;
+}
+
+static void zput(unsigned b)
+{
+    zwin[zpos] = (u8)b;
+    zpos = (zpos + 1) & 0x7FFF;
+    png_byte(b);
+}
+
+static void inflate(void)
+{
+    static const u16 lbase[29] = {
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+        35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258 };
+    static const u8 lext[29] = {
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+        3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0 };
+    static const u16 dbase[30] = {
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+        257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145,
+        8193, 12289, 16385, 24577 };
+    static const u8 dext[30] = {
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+        7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13 };
+    static const u8 order[19] = {
+        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15 };
+    static u8 lens[320];
+    struct huff *hl = &ht[0], *hd = &ht[1];
+    unsigned last, type, i, n, len, nlen, ndist;
+    int sym;
+
+    i = zbyte();                /* zlib header: deflate, no dictionary */
+    n = zbyte();
+    if ((i & 15) != 8 || ((i << 8) | n) % 31 || (n & 32)) {
+        fail("bad PNG data");
+        return;
+    }
+    do {
+        last = zbit();
+        type = zbits(2);
+        if (type == 0) {        /* stored block */
+            zcnt = 0;
+            len = zbyte();
+            len |= zbyte() << 8;
+            zbyte();
+            zbyte();
+            while (len-- && !stop)
+                zput(zbyte());
+            continue;
+        }
+        if (type == 1) {        /* fixed codes */
+            for (i = 0; i < 288; ++i)
+                lens[i] = i < 144 ? 8 : i < 256 ? 9 : i < 280 ? 7 : 8;
+            huff_build(hl, lens, 288);
+            memset(lens, 5, 30);
+            huff_build(hd, lens, 30);
+        } else if (type == 2) { /* dynamic codes */
+            nlen = zbits(5) + 257;
+            ndist = zbits(5) + 1;
+            n = zbits(4) + 4;
+            memset(lens, 0, 19);
+            for (i = 0; i < n; ++i)
+                lens[order[i]] = (u8)zbits(3);
+            huff_build(hl, lens, 19);
+            for (i = 0; i < nlen + ndist;) {
+                sym = huff_decode(hl, 0);
+                if (sym < 0)
+                    break;
+                if (sym < 16) {
+                    lens[i++] = (u8)sym;
+                    continue;
+                }
+                if (sym == 16) {
+                    if (i == 0)
+                        break;
+                    len = lens[i - 1];
+                    n = 3 + zbits(2);
+                } else {
+                    len = 0;
+                    n = sym == 17 ? 3 + zbits(3) : 11 + zbits(7);
+                }
+                if (i + n > nlen + ndist)
+                    break;
+                while (n--)
+                    lens[i++] = (u8)len;
+            }
+            if (i != nlen + ndist || nlen > 286 || ndist > 30) {
+                fail("bad PNG data");
+                return;
+            }
+            huff_build(hl, lens, nlen);
+            huff_build(hd, lens + nlen, ndist);
+        } else {
+            fail("bad PNG data");
+            return;
+        }
+        while (!stop) {         /* the block's literals and copies */
+            sym = huff_decode(hl, 0);
+            if (sym < 0 || sym > 285) {
+                fail("bad PNG data");
+                return;
+            }
+            if (sym < 256)
+                zput(sym);
+            else if (sym == 256)
+                break;
+            else {
+                sym -= 257;
+                len = lbase[sym] + zbits(lext[sym]);
+                sym = huff_decode(hd, 0);
+                if (sym < 0 || sym > 29) {
+                    fail("bad PNG data");
+                    return;
+                }
+                n = dbase[sym] + zbits(dext[sym]);
+                while (len-- && !stop)
+                    zput(zwin[(zpos - n) & 0x7FFF]);
+            }
+        }
+    } while (!last && !stop);
+}
+
+static void load_png(void)
+{
+    static const u8 chans[7] = { 1, 0, 3, 1, 2, 0, 4 };
+    u32 len, type, w = 0, h = 0, bits;
+    unsigned i, n, il = 0;
+    int have_ihdr = 0;
+
+    img_type = "PNG";
+    skip(8);                    /* signature */
+    for (;;) {
+        len = get32be();
+        type = get32be();
+        if (at_eof) {
+            fail("no picture data in PNG file");
+            return;
+        }
+        if (type == 0x49484452L) {              /* IHDR */
+            w = get32be();
+            h = get32be();
+            depth = get8();
+            ctype = get8();
+            n = get8() | get8();                /* compression, filter */
+            il = get8();
+            if (n || ctype > 6 || !chans[ctype]) {
+                fail("unsupported PNG format");
+                return;
+            }
+            have_ihdr = 1;
+            len -= 13;
+        } else if (type == 0x504C5445L) {       /* PLTE */
+            memset(pal, 0, sizeof pal);
+            for (i = 0; i < 768 && i < len; ++i)
+                pal[i] = (u8)get8();
+            len -= i;
+        } else if (type == 0x74524E53L && ctype == 3) { /* tRNS */
+            for (i = 0; i < 256 && i < len; ++i) {
+                n = get8();
+                pal[3 * i] = (u8)mul255(pal[3 * i], n);
+                pal[3 * i + 1] = (u8)mul255(pal[3 * i + 1], n);
+                pal[3 * i + 2] = (u8)mul255(pal[3 * i + 2], n);
+            }
+            len -= i;
+        } else if (type == 0x49444154L) {       /* IDAT */
+            break;
+        } else if (type == 0x49454E44L) {       /* IEND */
+            fail("no picture data in PNG file");
+            return;
+        }
+        skip(len + 4);          /* the rest, and the CRC */
+    }
+    if (!have_ihdr) {
+        fail("bad PNG file");
+        return;
+    }
+    img_w = (unsigned)w;
+    img_h = (unsigned)h;
+    if (w == 0 || h == 0 || w > MAXW || h > MAXH) {
+        fail("unsupported picture size");
+        return;
+    }
+    if (il) {
+        fail("interlaced PNG not supported");
+        return;
+    }
+    bits = (u32)chans[ctype] * depth;
+    if (!(depth == 1 || depth == 2 || depth == 4 || depth == 8 || depth == 16) ||
+        (ctype == 3 && depth > 8) || (ctype != 0 && ctype != 3 && depth < 8)) {
+        fail("unsupported PNG format");
+        return;
+    }
+    prb = (unsigned)((w * bits + 7) / 8);
+    pbpp = (unsigned)((bits + 7) / 8);
+    fmt = ctype == 3 ? FMT_INDEX : ctype == 0 || ctype == 4 ? FMT_GRAY : FMT_RGB;
+    if ((w * bits + 7) / 8 >= 65000L) {
+        fail("unsupported picture size");
+        return;
+    }
+    zwin = alloc(32768L);
+    pcur = alloc(prb);
+    pprev = alloc(prb);
+    rowbuf = alloc(fmt == FMT_RGB ? 3 * w : w);
+    if (stop || !begin())
+        return;
+    memset(pprev, 0, prb);      /* the row above the first is zeros */
+    idat_left = len;
+    inflate();
+    if (py < img_h)
+        fail("PNG data ends early");
+}
+
+/* ------------------------------------------------------------------ */
+/* JPEG: baseline and extended sequential Huffman JPEG (JFIF), grey or */
+/* YCbCr, with 1x or 2x chroma subsampling either way.  Progressive    */
+/* JPEG would need the whole picture's coefficients in memory, so it   */
+/* is not supported.                                                   */
+/* ------------------------------------------------------------------ */
+struct comp {
+    unsigned id, h, v, tq, td, ta, sx, sy;
+    int pred;                   /* DC predictor */
+    int q[64];                  /* dequantization, with the IDCT scaling */
+    u8 *rows[16];               /* this MCU row of the component */
+};
+static struct comp jc[3];
+static int blk[64];
+static unsigned jbuf, jcnt, jmark;
+
+/* Zigzag order to natural order. */
+static const u8 zz[64] = {
+     0,  1,  8, 16,  9,  2,  3, 10, 17, 24, 32, 25, 18, 11,  4,  5,
+    12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13,  6,  7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63
+};
+
+/* The next bit of entropy-coded data.  FF 00 stands for FF; at any
+ * other marker, zeros are supplied. */
+static unsigned jbit(void)
+{
+    unsigned c;
+    if (jcnt == 0) {
+        c = 0;
+        if (!jmark) {
+            c = get8();
+            if (c == 0xFF) {
+                do                      /* (FF bytes may pad a marker) */
+                    jmark = get8();
+                while (jmark == 0xFF);
+                c = jmark ? 0 : 0xFF;
+            }
+        }
+        jbuf = c;
+        jcnt = 8;
+    }
+    --jcnt;
+    return (jbuf >> jcnt) & 1;
+}
+
+/* An s-bit signed value (JPEG's RECEIVE and EXTEND). */
+static int jvalue(unsigned s)
+{
+    unsigned v = 0, i;
+    for (i = 0; i < s; ++i)
+        v = (v << 1) | jbit();
+    if (v < (1U << (s - 1)))
+        return (int)v - (int)((1U << s) - 1);
+    return (int)v;
+}
+
+/* At a restart marker: skip to it and reset the DC predictors. */
+static void jrestart(void)
+{
+    jcnt = 0;
+    if (!jmark) {
+        while (get8() != 0xFF && !at_eof)
+            ;
+        while (get8() == 0xFF && !at_eof)
+            ;
+    }
+    jmark = 0;
+    jc[0].pred = jc[1].pred = jc[2].pred = 0;
+}
+
+/* Decode one 8x8 block into blk[].  Returns 1 if it has AC terms, 0 if
+ * only DC, -1 if the data is bad. */
+static int jblock(struct comp *c)
+{
+    int s, r, k, ac = 0;
+    memset(blk, 0, sizeof blk);
+    s = huff_decode(&ht[c->td], 1);
+    if (s < 0 || s > 15)
+        return -1;
+    if (s)
+        c->pred += jvalue(s);
+    blk[0] = c->pred * c->q[0];
+    for (k = 1; k < 64; ++k) {
+        s = huff_decode(&ht[4 + c->ta], 1);
+        if (s < 0)
+            return -1;
+        r = s >> 4;
+        s &= 15;
+        if (s == 0) {
+            if (r != 15)
+                break;          /* end of block */
+            k += 15;            /* sixteen zeros */
+            continue;
+        }
+        k += r;
+        if (k > 63)
+            return -1;
+        blk[zz[k]] = jvalue(s) * c->q[zz[k]];
+        ac = 1;
+    }
+    return ac;
+}
+
+/* One 8-point IDCT, in place, of p[0], p[s], ... p[7s]: the Arai-Agui-
+ * Nakajima flow graph (as in IJG's jidctfst.c), with 8-bit constants. */
+#define MUL(v, c) ((int)(((long)(v) * (c)) >> 8))
+static void idct1(int *p, int s)
+{
+    int t0, t1, t2, t3, t4, t5, t6, t7, t10, t11, t12, t13;
+    int z5, z10, z11, z12, z13;
+
+    if (s == 8 && !(p[8] | p[16] | p[24] | p[32] | p[40] | p[48] | p[56])) {
+        p[8] = p[16] = p[24] = p[32] = p[40] = p[48] = p[56] = p[0];
+        return;                 /* a column with no AC terms */
+    }
+    t10 = p[0] + p[4 * s];      /* even part */
+    t11 = p[0] - p[4 * s];
+    t13 = p[2 * s] + p[6 * s];
+    t12 = MUL(p[2 * s] - p[6 * s], 362) - t13;         /* 1.414213562 */
+    t0 = t10 + t13;
+    t3 = t10 - t13;
+    t1 = t11 + t12;
+    t2 = t11 - t12;
+    z13 = p[5 * s] + p[3 * s];  /* odd part */
+    z10 = p[5 * s] - p[3 * s];
+    z11 = p[s] + p[7 * s];
+    z12 = p[s] - p[7 * s];
+    t7 = z11 + z13;
+    t11 = MUL(z11 - z13, 362);                          /* 1.414213562 */
+    z5 = MUL(z10 + z12, 473);                           /* 1.847759065 */
+    t10 = MUL(z12, 277) - z5;                           /* 1.082392200 */
+    t12 = z5 - MUL(z10, 669);                           /* 2.613125930 */
+    t6 = t12 - t7;
+    t5 = t11 - t6;
+    t4 = t10 + t5;
+    p[0] = t0 + t7;
+    p[7 * s] = t0 - t7;
+    p[s] = t1 + t6;
+    p[6 * s] = t1 - t6;
+    p[2 * s] = t2 + t5;
+    p[5 * s] = t2 - t5;
+    p[4 * s] = t3 + t4;
+    p[3 * s] = t3 - t4;
+}
+
+static u8 clamp(int v)
+{
+    return (u8)(v < 0 ? 0 : v > 255 ? 255 : v);
+}
+
+/* Inverse-transform blk[] into 8 rows at column x.  The dequantization
+ * left the values 4 times too large and the two passes add 8 more, so
+ * the result is divided by 32, then 128 is added back. */
+static void jput(int ac, u8 **rows, unsigned x)
+{
+    unsigned i, j;
+    int *p;
+    u8 *o;
+    if (!ac) {                  /* flat block */
+        u8 v = clamp(((blk[0] + 16) >> 5) + 128);
+        for (i = 0; i < 8; ++i)
+            memset(rows[i] + x, v, 8);
+        return;
+    }
+    for (i = 0; i < 8; ++i)
+        idct1(blk + i, 8);
+    for (i = 0; i < 8; ++i) {
+        p = blk + 8 * i;
+        idct1(p, 1);
+        o = rows[i] + x;
+        for (j = 0; j < 8; ++j)
+            o[j] = clamp(((p[j] + 16) >> 5) + 128);
+    }
+}
+
+static void load_jpeg(void)
+{
+    /* cos(k pi / 16) * sqrt(2), in 1/16384ths: the AAN scale factors */
+    static const u16 aan[8] = { 16384, 22725, 21407, 19266,
+                                16384, 12873, 8867, 4520 };
+    static u16 qt[4][64];
+    static int cr_r[256], cb_b[256], cr_g[256], cb_g[256];
+    struct comp *c;
+    unsigned m, len, i, j, k, n, nc = 0, ns, ri = 0, rleft, hmax = 1, vmax = 1;
+    unsigned mx, my, mcus_x, mcus_y, x, v, h, gray;
+    unsigned so[3];             /* scan order of the components */
+    int r;
+    u32 y;
+    u8 *d, *yr, *cbr, *crr;
+
+    img_type = "JPEG";
+    skip(2);                    /* SOI */
+    for (;;) {                  /* markers up to the start of scan */
+        if (get8() != 0xFF) {
+            fail("bad JPEG file");
+            return;
+        }
+        do
+            m = get8();
+        while (m == 0xFF);
+        if (at_eof) {
+            fail("JPEG file ends early");
+            return;
+        }
+        if (m == 0x01 || m == 0xD8 || (m >= 0xD0 && m <= 0xD7))
+            continue;           /* markers without a length */
+        if (m == 0xD9) {
+            fail("no picture in JPEG file");
+            return;
+        }
+        len = get16be();
+        if (len < 2) {
+            fail("bad JPEG file");
+            return;
+        }
+        len -= 2;
+        if (m == 0xDB) {        /* DQT: quantization tables */
+            while (len >= 65) {
+                n = get8();     /* precision (8 or 16 bits) and table */
+                k = n >> 4 ? 129 : 65;
+                if (len < k) {
+                    fail("bad JPEG file");
+                    return;
+                }
+                len -= k;
+                for (k = 0; k < 64; ++k)
+                    qt[n & 3][zz[k]] = n >> 4 ? get16be() : get8();
+            }
+        } else if (m == 0xC4) { /* DHT: Huffman tables */
+            while (len >= 17) {
+                struct huff *t;
+                n = get8();
+                t = &ht[(n >> 4 ? 4 : 0) + (n & 3)];
+                t->count[0] = 0;
+                for (k = 1, j = 0; k <= 16; ++k)
+                    j += t->count[k] = (u16)get8();
+                if (j > 256 || len < 17 + j) {
+                    fail("bad JPEG file");
+                    return;
+                }
+                for (k = 0; k < j; ++k)
+                    t->sym[k] = (u16)get8();
+                len -= 17 + j;
+            }
+        } else if (m == 0xC0 || m == 0xC1) {   /* SOF: frame header */
+            if (get8() != 8) {
+                fail("only 8-bit JPEG is supported");
+                return;
+            }
+            img_h = get16be();
+            img_w = get16be();
+            nc = get8();
+            if (nc != 1 && nc != 3) {
+                fail("CMYK JPEG not supported");
+                return;
+            }
+            if (len < 6 + 3 * nc) {
+                fail("bad JPEG file");
+                return;
+            }
+            for (i = 0; i < nc; ++i) {
+                jc[i].id = get8();
+                n = get8();
+                jc[i].h = n >> 4;
+                jc[i].v = n & 15;
+                jc[i].tq = get8() & 3;
+            }
+            len -= 6 + 3 * nc;
+        } else if (m >= 0xC2 && m <= 0xCF && m != 0xC4 && m != 0xC8 && m != 0xCC) {
+            fail(m == 0xC2 ? "progressive JPEG not supported"
+                           : "unsupported JPEG type");
+            return;
+        } else if (m == 0xDD && len >= 2) {    /* DRI: restart interval */
+            ri = get16be();
+            len -= 2;
+        } else if (m == 0xDA) { /* SOS: start of scan */
+            break;
+        }
+        skip(len);
+    }
+
+    ns = get8();
+    if (nc == 0 || ns != nc) {
+        fail(nc ? "multi-scan JPEG not supported" : "bad JPEG file");
+        return;
+    }
+    for (i = 0; i < ns; ++i) {
+        k = get8();
+        n = get8();
+        for (j = 0; j < nc && jc[j].id != k; ++j)
+            ;
+        if (j == nc) {
+            fail("bad JPEG file");
+            return;
+        }
+        so[i] = j;
+        jc[j].td = (n >> 4) & 3;
+        jc[j].ta = n & 3;
+    }
+    skip(3);                    /* spectral selection: fixed in baseline */
+    if (img_w == 0 || img_h == 0 || img_w > MAXW) {
+        fail("unsupported picture size");
+        return;
+    }
+    /* Sampling: 1 or 2 in each direction.  A lone component has one
+     * block per MCU whatever its factors say. */
+    for (i = 0; i < nc; ++i) {
+        c = &jc[i];
+        if (nc == 1)
+            c->h = c->v = 1;
+        if (c->h < 1 || c->h > 2 || c->v < 1 || c->v > 2) {
+            fail("unsupported JPEG sampling");
+            return;
+        }
+        if (c->h > hmax)
+            hmax = c->h;
+        if (c->v > vmax)
+            vmax = c->v;
+    }
+    mcus_x = (img_w + 8 * hmax - 1) / (8 * hmax);
+    mcus_y = (img_h + 8 * vmax - 1) / (8 * vmax);
+    /* Grey: a one-component picture, or -g with a full-size Y. */
+    gray = nc == 1 || (opt_gray && jc[0].h == hmax && jc[0].v == vmax);
+    fmt = gray ? FMT_GRAY : FMT_RGB;
+    for (i = 0; i < nc; ++i) {
+        c = &jc[i];
+        c->sx = c->h < hmax;
+        c->sy = c->v < vmax;
+        c->pred = 0;
+        /* Dequantization with the AAN scale factors folded in, times 4
+         * for precision in the 16-bit IDCT. */
+        for (k = 0; k < 64; ++k)
+            c->q[k] = (int)(((((long)qt[c->tq][k] * aan[k >> 3] + 8192) >> 14)
+                             * aan[k & 7] + 2048) >> 12);
+        if (i == 0 || !gray)
+            for (k = 0; k < 8 * c->v; ++k)
+                if ((c->rows[k] = alloc(8L * mcus_x * c->h)) == NULL)
+                    return;
+    }
+    if (!gray) {
+        rowbuf = alloc(3L * img_w);
+        for (i = 0; i < 256; ++i) {     /* YCbCr to RGB (JFIF) */
+            long t = (long)i - 128;
+            cr_r[i] = (int)((91881L * t + 32768L) >> 16);
+            cb_b[i] = (int)((116130L * t + 32768L) >> 16);
+            cr_g[i] = (int)((46802L * t + 32768L) >> 16);
+            cb_g[i] = (int)((22554L * t + 32768L) >> 16);
+        }
+    }
+    if (stop || !begin())
+        return;
+
+    jcnt = jmark = 0;
+    rleft = ri;
+    for (my = 0; my < mcus_y && !stop; ++my) {
+        for (mx = 0; mx < mcus_x && !stop; ++mx) {
+            if (ri) {
+                if (rleft == 0) {
+                    jrestart();
+                    rleft = ri;
+                }
+                --rleft;
+            }
+            for (i = 0; i < nc && !stop; ++i) {
+                c = &jc[so[i]];
+                for (v = 0; v < c->v && !stop; ++v)
+                    for (h = 0; h < c->h && !stop; ++h) {
+                        r = jblock(c);
+                        if (r < 0)
+                            fail("bad JPEG data");
+                        else if (c == jc || !gray)  /* (skip unused chroma) */
+                            jput(r, c->rows + 8 * v, 8 * (mx * c->h + h));
+                    }
+            }
+            if (at_eof)
+                fail("JPEG file ends early");
+        }
+        /* Deliver this MCU row's picture rows (even after bad data). */
+        for (j = 0; j < 8 * vmax && !quit && !dead; ++j) {
+            y = (u32)my * 8 * vmax + j;
+            if (y >= img_h)
+                break;
+            check_keys();
+            if (!row_needed((unsigned)y))
+                continue;
+            if (gray) {
+                put_row((unsigned)y, jc[0].rows[j]);
+                continue;
+            }
+            yr = jc[0].rows[j >> jc[0].sy];
+            cbr = jc[1].rows[j >> jc[1].sy];
+            crr = jc[2].rows[j >> jc[2].sy];
+            for (x = 0, d = rowbuf; x < img_w; ++x, d += 3) {
+                int yy = yr[x >> jc[0].sx];
+                unsigned cb = cbr[x >> jc[1].sx], cr = crr[x >> jc[2].sx];
+                d[0] = clamp(yy + cr_r[cr]);
+                d[1] = clamp(yy - cb_g[cb] - cr_g[cr]);
+                d[2] = clamp(yy + cb_b[cb]);
+            }
+            put_row((unsigned)y, rowbuf);
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+
+static void on_break(int sig)
+{
+    (void)sig;
+    quit = 1;
+    signal(SIGINT, on_break);
+}
+
+static void usage(void)
+{
+    puts("PGCIMG 1.0 - show BMP, PNG and JPEG pictures on an IBM PGC or a Matrox PG board\n"
+         "\n"
+         "usage: PGCIMG [-c] [-g] [-n] [-v] picture\n"
+         "  -c  crop pictures larger than the screen instead of shrinking them\n"
+         "  -g  grey scale\n"
+         "  -n  no dithering\n"
+         "  -v  describe the board and the picture afterwards\n"
+         "\n"
+         "Press a key to return to DOS; Esc stops loading.");
+    exit(1);
+}
+
+int main(int argc, char **argv)
+{
+    const char *name = NULL;
+    unsigned m[4];
+    int i, c;
+
+    for (i = 1; i < argc; ++i) {
+        if ((argv[i][0] == '-' || argv[i][0] == '/') && argv[i][1] &&
+            !argv[i][2]) {      /* -x or /x */
+            switch (argv[i][1] | 0x20) {
+            case 'c': opt_crop = 1; break;
+            case 'g': opt_gray = 1; break;
+            case 'n': opt_nodither = 1; break;
+            case 'v': opt_verbose = 1; break;
+            default: usage();
+            }
+        } else if (name == NULL)
+            name = argv[i];
+        else
+            usage();
+    }
+    if (name == NULL)
+        usage();
+    fp = fopen(name, "rb");
+    if (fp == NULL) {
+        printf("pgcimg: cannot open %s\n", name);
+        return 1;
+    }
+    setvbuf(fp, NULL, _IOFBF, 4096);
+    for (i = 0; i < 4; ++i)
+        m[i] = get8();
+    rewind(fp);
+    at_eof = 0;
+    signal(SIGINT, on_break);
+
+    if (m[0] == 'B' && m[1] == 'M')
+        load_bmp();
+    else if (m[0] == 0x89 && m[1] == 'P' && m[2] == 'N' && m[3] == 'G')
+        load_png();
+    else if (m[0] == 0xFF && m[1] == 0xD8)
+        load_jpeg();
+    else
+        fail("not a BMP, PNG or JPEG file");
+
+    if (board != NONE) {
+        if (shown && !quit && !dead) {
+            c = getch();        /* the picture stays until a key */
+            if (c == 0 || c == 0xE0)
+                (void)getch();
+        }
+        board_close();
+    }
+    fclose(fp);
+
+    if (opt_verbose) {
+        if (board != NONE)
+            printf("Board:   %s at %04X:0000, %ux%u, %d-bit LUT\n",
+                   board_name, board_seg, scr_w, scr_h, dac8 ? 8 : 4);
+        if (shown)
+            printf("Picture: %s %ux%u, shown %ux%u\n",
+                   img_type, img_w, img_h, out_w, out_h);
+    }
+    if (board_err)
+        printf("pgcimg: the board reported error %u\n", board_err);
+    if (err == NULL && dead)
+        err = "the board stopped answering";
+    if (err == NULL && board == NONE)
+        err = "no board found";
+    if (err != NULL) {
+        printf("pgcimg: %s: %s\n", name, err);
+        if (board == NONE)
+            puts("Looked for a LIB Shell board at C600h (or $PG1281) and a PGC "
+                 "at C6000h and C6400h.");
+        return 1;
+    }
+    return 0;
+}
