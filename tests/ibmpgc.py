@@ -30,7 +30,11 @@ to the warm restart flag are lost), --race NS (an access that starts within
 NS nanoseconds of the previous one is cut short: the write is lost, the read
 returns FFh, as when a fast PC catches the PGC still giving its bus back;
 instruction time is not counted, so this is the harshest case), --flaky N
-(every Nth access is cut short the same way), --shadow ro|rw
+(every Nth access is cut short the same way), --runs N (run the program N
+times in a row; the PGC keeps its state between runs), --desync (the
+firmware's record of the display, byte 4A8h, says "picture" while the
+emulator is on show, as when a warm restart cuts a display switch short),
+--shadow ro|rw
 (BIOS shadowing of C0000h-C7FFFh: reads from a stale copy, writes lost too
 with rw), --mips (PC speed, default 5: a 386), --seconds (give up after this
 much simulated time).
@@ -59,6 +63,8 @@ ap.add_argument("--wedged", action="store_true")
 ap.add_argument("--nowarm", action="store_true")
 ap.add_argument("--race", type=float, default=0.0)
 ap.add_argument("--flaky", type=int, default=0)
+ap.add_argument("--runs", type=int, default=1)
+ap.add_argument("--desync", action="store_true")
 ap.add_argument("--shadow", choices=("ro", "rw"))
 ap.add_argument("--mips", type=float, default=5.0)
 ap.add_argument("--seconds", type=float, default=120.0)
@@ -201,13 +207,13 @@ if a.wedged:                            # reply ring full, commands still queued
     pg.mem_write(0x28300, bytes([wp]))
     pgc_run(int(PGC_MIPS * 300000))
     say("wedged: 300-30F", bytes(pg.mem_read(0x28300, 16)).hex(" "))
+if a.desync:                            # the firmware believes its picture
+    pg.mem_write(0x284A8, b"\x00")      # is shown (byte 4A8h = 0) while
+    say("desync: 4A8h = 00 with the emulator on show")  # the emulator is
 shadow = bytearray(pg.mem_read(0x28000, 0x400))  # what a BIOS shadow would hold
 
 # ------------------------------------------------------------------- the PC
 H = {"time": 0.0, "exit": None, "tick": 0, "accesses": 0, "keys": 0, "last": -1.0, "cut": 0}
-pc = Uc(UC_ARCH_X86, UC_MODE_16)
-pc.mem_map(0x00000, 0xC6000)
-pc.mem_map(0xC7000, 0x100000 - 0xC7000)
 
 
 def advance(us, pgc_runs=True):
@@ -266,7 +272,6 @@ def comm_write(u, off, size, value, data):
             pg.mem_write(0x28000 + o, bytes([b]))
 
 
-pc.mmio_map(0xC6000, 0x1000, comm_read, None, comm_write, None)
 
 
 def port_in(u, port, size, data):
@@ -277,36 +282,6 @@ def port_in(u, port, size, data):
 def port_out(u, port, size, value, data):
     advance(1.0)
 
-
-pc.hook_add(UC_HOOK_INSN, port_in, None, 1, 0, UC_X86_INS_IN)
-pc.hook_add(UC_HOOK_INSN, port_out, None, 1, 0, UC_X86_INS_OUT)
-
-# Load the EXE after a PSP and an environment.
-data = open(a.program, "rb").read()
-(sig, last, pages, nrel, hdrpar, minalloc, maxalloc, ss0, sp0, csum, ip0, cs0,
- reloff) = struct.unpack("<2sHHHHHHHHHHHH", data[:26])
-img = data[hdrpar * 16:(pages - (1 if last else 0)) * 512 + (last or 512)]
-ENV, PSP = 0x0700, 0x0800
-LOAD = PSP + 0x10
-pc.mem_write(LOAD * 16, img)
-for i in range(nrel):
-    o, s = struct.unpack("<HH", data[reloff + 4 * i:reloff + 4 * i + 4])
-    ad = (LOAD + s) * 16 + o
-    v = struct.unpack("<H", pc.mem_read(ad, 2))[0]
-    pc.mem_write(ad, struct.pack("<H", (v + LOAD) & 0xFFFF))
-env = "".join("%s=%s\0" % kv for kv in (("PATH", "C:\\"), ("COMSPEC", "C:\\COMMAND.COM")) +
-              tuple((k, os.environ[k]) for k in ("PG1281",) if k in os.environ))
-pc.mem_write(ENV * 16, env.encode() + b"\0\1\0C:\\PROGRAM.EXE\0")
-tail = (" " + " ".join(a.args)).encode() if a.args else b""
-psp = bytearray(256)
-psp[0:2] = b"\xCD\x20"
-psp[2:4] = struct.pack("<H", 0xA000)    # first segment after the program
-psp[0x2C:0x2E] = struct.pack("<H", ENV)
-psp[0x80] = len(tail)
-psp[0x81:0x81 + len(tail) + 1] = tail + b"\r"
-pc.mem_write(PSP * 16, bytes(psp))
-blocks = {PSP: 0xA000 - PSP}            # memory blocks: segment -> paragraphs
-files, nexth = {}, [5]
 
 
 def r(reg): return pc.reg_read(reg)
@@ -435,23 +410,67 @@ def intr(u, intno, data):
         say("unhandled INT %02X AX=%04X" % (intno, r(UC_X86_REG_AX)))
 
 
-pc.hook_add(UC_HOOK_INTR, intr)
-pc.reg_write(UC_X86_REG_DS, PSP); pc.reg_write(UC_X86_REG_ES, PSP)
-pc.reg_write(UC_X86_REG_SS, LOAD + ss0); pc.reg_write(UC_X86_REG_SP, sp0)
-pc.reg_write(UC_X86_REG_CS, LOAD + cs0); pc.reg_write(UC_X86_REG_IP, ip0)
-SLICE = 20000
-while H["exit"] is None and H["time"] < a.seconds * 1e6:
-    try:
-        pc.emu_start(r(UC_X86_REG_CS) * 16 + r(UC_X86_REG_IP), 0x100000, count=SLICE)
-    except UcError as e:
-        say("PC CPU error %s at %04x:%04x" % (e, r(UC_X86_REG_CS), r(UC_X86_REG_IP)))
+def run_program(n):
+    """Load the program on a fresh PC (the PGC keeps its state) and run it."""
+    global pc, blocks, files, nexth
+    H["exit"], H["keys"] = None, 0
+    pc = Uc(UC_ARCH_X86, UC_MODE_16)
+    pc.mem_map(0x00000, 0xC6000)
+    pc.mem_map(0xC7000, 0x100000 - 0xC7000)
+    pc.mmio_map(0xC6000, 0x1000, comm_read, None, comm_write, None)
+    pc.hook_add(UC_HOOK_INSN, port_in, None, 1, 0, UC_X86_INS_IN)
+    pc.hook_add(UC_HOOK_INSN, port_out, None, 1, 0, UC_X86_INS_OUT)
+    # Load the EXE after a PSP and an environment.
+    data = open(a.program, "rb").read()
+    (sig, last, pages, nrel, hdrpar, minalloc, maxalloc, ss0, sp0, csum, ip0, cs0,
+     reloff) = struct.unpack("<2sHHHHHHHHHHHH", data[:26])
+    img = data[hdrpar * 16:(pages - (1 if last else 0)) * 512 + (last or 512)]
+    ENV, PSP = 0x0700, 0x0800
+    LOAD = PSP + 0x10
+    pc.mem_write(LOAD * 16, img)
+    for i in range(nrel):
+        o, s = struct.unpack("<HH", data[reloff + 4 * i:reloff + 4 * i + 4])
+        ad = (LOAD + s) * 16 + o
+        v = struct.unpack("<H", pc.mem_read(ad, 2))[0]
+        pc.mem_write(ad, struct.pack("<H", (v + LOAD) & 0xFFFF))
+    env = "".join("%s=%s\0" % kv for kv in (("PATH", "C:\\"), ("COMSPEC", "C:\\COMMAND.COM")) +
+                  tuple((k, os.environ[k]) for k in ("PG1281",) if k in os.environ))
+    pc.mem_write(ENV * 16, env.encode() + b"\0\1\0C:\\PROGRAM.EXE\0")
+    tail = (" " + " ".join(a.args)).encode() if a.args else b""
+    psp = bytearray(256)
+    psp[0:2] = b"\xCD\x20"
+    psp[2:4] = struct.pack("<H", 0xA000)    # first segment after the program
+    psp[0x2C:0x2E] = struct.pack("<H", ENV)
+    psp[0x80] = len(tail)
+    psp[0x81:0x81 + len(tail) + 1] = tail + b"\r"
+    pc.mem_write(PSP * 16, bytes(psp))
+    blocks = {PSP: 0xA000 - PSP}            # memory blocks: segment -> paragraphs
+    files, nexth = {}, [5]
+    pc.hook_add(UC_HOOK_INTR, intr)
+    pc.reg_write(UC_X86_REG_DS, PSP); pc.reg_write(UC_X86_REG_ES, PSP)
+    pc.reg_write(UC_X86_REG_SS, LOAD + ss0); pc.reg_write(UC_X86_REG_SP, sp0)
+    pc.reg_write(UC_X86_REG_CS, LOAD + cs0); pc.reg_write(UC_X86_REG_IP, ip0)
+    SLICE = 20000
+    while H["exit"] is None and H["time"] < a.seconds * 1e6:
+        try:
+            pc.emu_start(r(UC_X86_REG_CS) * 16 + r(UC_X86_REG_IP), 0x100000, count=SLICE)
+        except UcError as e:
+            say("PC CPU error %s at %04x:%04x" % (e, r(UC_X86_REG_CS), r(UC_X86_REG_IP)))
+            break
+        advance(SLICE / a.mips)
+    pgc_run(int(PGC_MIPS * 100000))    # the board's next few frames
+    if H["exit"] is None:
+        say("still running after %.0f simulated seconds, at %04x:%04x" %
+            (H["time"] / 1e6, r(UC_X86_REG_CS), r(UC_X86_REG_IP)))
+    say("run %d: exit %s at %.1f simulated seconds; %d board accesses (%d cut short); PGC showing %s; 300-30F %s" % (
+        n, H["exit"], H["time"] / 1e6, H["accesses"], H["cut"],
+        "its picture" if P["func"] & 2 else "the emulator", bytes(pg.mem_read(0x28300, 16)).hex(" ")))
+    return H["exit"]
+
+
+status = 0
+for n in range(1, a.runs + 1):
+    status = run_program(n)
+    if status is None:
         break
-    advance(SLICE / a.mips)
-pgc_run(int(PGC_MIPS * 100000))        # the board's next few frames
-if H["exit"] is None:
-    say("still running after %.0f simulated seconds, at %04x:%04x" %
-        (H["time"] / 1e6, r(UC_X86_REG_CS), r(UC_X86_REG_IP)))
-say("exit %s after %.1f simulated seconds; %d board accesses (%d cut short); PGC showing %s; 300-30F %s" % (
-    H["exit"], H["time"] / 1e6, H["accesses"], H["cut"],
-    "its picture" if P["func"] & 2 else "the emulator", bytes(pg.mem_read(0x28300, 16)).hex(" ")))
-sys.exit(2 if H["exit"] is None else H["exit"])
+sys.exit(2 if status is None else status)

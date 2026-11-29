@@ -514,6 +514,8 @@ def firmware(roms, exe):
              ["IBM PGC at C600", "showing its picture", "exit 0", "showing the emulator"]),
             ("firmware: fast PC, accesses race the board", ["--emu", "--race", "400", "--out", "fw.ppm"],
              ["-v", "small.bmp"], ["IBM PGC at C600", "(0 cut short)", "exit 0"]),
+            ("firmware: two runs in a row on a fast PC", ["--emu", "--race", "400", "--runs", "2"],
+             ["-v", "small.bmp"], ["run 1: exit 0", "run 2: exit 0 at"]),
             ("firmware: every 50th access cut short", ["--emu", "--flaky", "50", "--out", "fw.ppm"],
              ["-v", "small.bmp"], ["IBM PGC at C600", "exit 0"]),
             ("firmware: board left mid-command", ["--emu", "--stuck"], ["-d", "small.bmp"],

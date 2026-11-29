@@ -21,8 +21,8 @@ also be written `/c`, `/g` and so on.
 
 ## Download
 
-[downloads/pgcimg-0.1.5.zip](downloads/pgcimg-0.1.5.zip) holds `pgcimg.exe`
-0.1.5, built with OpenWatcom as described under [Building](#building), and
+[downloads/pgcimg-0.1.6.zip](downloads/pgcimg-0.1.6.zip) holds `pgcimg.exe`
+0.1.6, built with OpenWatcom as described under [Building](#building), and
 the license. Unzip it on the DOS machine (PKUNZIP 2.04g or later, or any
 unzip) and run `pgcimg`.
 
@@ -67,14 +67,18 @@ PGC (see Credits).
   only by the 8088's hold acknowledge. An access that arrives within that
   time can therefore be ended at once without reaching the board's RAM: the
   write is lost, or the read returns rubbish. An XT never makes two accesses
-  that close together, but a 386 does. PGCIMG therefore makes an ISA I/O
-  cycle (two reads of port 61h) before every access to the board. That costs
-  well under a second for a full screen.
-- In case an access still fails, every byte written to the IBM PGC is read
-  back and written again if it did not stick. Every byte read is read again
-  until two reads agree. `-d` and `-v` report these repeats as "bus
-  retries": more than a handful means the board and the PC's bus do not get
-  on, and a slower ISA bus clock should help.
+  that close together, but a 386 does. PGCIMG therefore makes ISA I/O cycles
+  (four reads of port 61h) before every access to the board. That costs
+  about a second for a full screen. To try another number, from 1 to 1000,
+  set it in the environment, for example `set PGCWAIT=16`.
+- In case an access still fails, every byte written to the IBM PGC must read
+  back correctly twice, or it is written again. Every byte read must read
+  the same three times in a row. `-v` reports the writes that had to be
+  repeated as "bus retries"; `-d` also shows the first few and what came
+  back. More than a handful means the board and the PC's bus do not get on.
+  Try a larger `PGCWAIT`; if that does not help, the bus timing is the
+  cause: lower the ISA bus clock to about 8 MHz, add wait states for 8-bit
+  memory cycles, or turn off "fast" bus options in the BIOS setup.
 - If the board stops answering while its picture is on show, PGCIMG sets the
   cold restart flag. The board then starts afresh on the emulator display,
   so the PC's text comes back without a reboot, and PGCIMG says so. (A PC
@@ -90,13 +94,21 @@ PGC (see Credits).
 - A board that was just switched on, or reset by another program, is given
   time to finish its self-tests. PGCIMG then discards replies left unread by
   an earlier program, since a board whose reply buffer is full stops working.
-  Then it sets the warm restart flag, which clears anything a previous program
-  left running. On a PG-640A this also ends Self-test B, which otherwise keeps
-  the board busy.
 - To count as found, the board must answer `COLOR 5Ah` and `FLAGRD 4` with
-  5Ah, so a stale reply cannot be mistaken for an answer. If it does not
-  answer, PGCIMG sets the cold restart flag once. The board then starts afresh
-  as at power-up, which also frees one stuck in the middle of a command.
+  5Ah, then `COLOR A5h` with A5h, so a stale reply cannot be mistaken for an
+  answer. A board left in order answers at once.
+- If it does not answer, PGCIMG sets the warm restart flag, which clears
+  anything a previous program left running. On a PG-640A this also ends
+  Self-test B, which otherwise keeps the board busy. If the board still does
+  not answer, PGCIMG sets the cold restart flag once. The board then starts
+  afresh as at power-up, which also frees one stuck in the middle of a
+  command.
+- PGCIMG does not restart a board that answers. The firmware acts on a
+  restart flag at its next vertical interrupt, which resets its command
+  buffer and abandons a display switch that is not finished. A restart
+  arriving late, in the middle of PGCIMG's commands, would garble them. For
+  the same reason, PGCIMG waits a few frames before returning to DOS, so
+  that the switch back to the emulator display is complete.
 
 ### If PGCIMG seems to hang
 
@@ -293,13 +305,15 @@ The ROMs are IBM copyright and are not included: `6137323.u44` (CRC32
 - **The PGC's 8088** runs the 1984 firmware and shares its 2 KB RAM with the
   PC at C6000h.
 
-The tests run `pgcimg.exe` on it seven times:
+The tests run `pgcimg.exe` on it eight times:
 
 - **A normal run:** it must find the IBM PGC and draw exactly the expected
   screen, then restore the emulator display.
 - **A fast PC (`--race 400`):** any access that starts within 400 ns of the
   previous one is cut short. No access may be cut short, and the screen must
   still be exact.
+- **Two runs in a row (`--runs 2`):** the second, on the board as the first
+  left it, must also succeed.
 - **Unreliable accesses (`--flaky 50`):** every 50th access is cut short
   anyway. The checked accesses must still give the exact screen.
 - **A board left in the middle of a command (`--stuck`):** it must recover.

@@ -41,7 +41,7 @@ typedef unsigned long u32;
 /* Major.minor.patch: the patch number goes up with every pushed code
  * change, and after 99 the minor number goes up instead (0.1.99 is
  * followed by 0.2.0). */
-#define VERSION "0.1.5"
+#define VERSION "0.1.6"
 
 #define MAXSCR 2048             /* the largest screen side handled */
 #define MAXW 16000U             /* widest picture: an RGB row fits 64 KB */
@@ -53,9 +53,10 @@ typedef unsigned long u32;
 /* Hardware access.  Both kinds of board are reached through a 1 KB    */
 /* window of memory at the board's segment.                            */
 /*                                                                     */
-/* Every access is preceded by two reads of port 61h (system control   */
-/* port B; reading it changes nothing), ISA I/O cycles that keep       */
-/* accesses at least about a microsecond apart.  The IBM PGC needs     */
+/* Every access is preceded by a few reads of port 61h (system control */
+/* port B; reading it changes nothing): ISA I/O cycles that keep       */
+/* accesses microseconds apart (4 reads, or the number in the          */
+/* environment variable PGCWAIT, from 1 to 1000).  The IBM PGC needs   */
 /* that: each host access holds its 8088 off the bus (HOLD), and after */
 /* one ends the board takes a few hundred nanoseconds to give the bus  */
 /* back to its 8088 before it can be held again.  Its host FPLA judges */
@@ -65,6 +66,8 @@ typedef unsigned long u32;
 /* accesses that close together; a 386 does (pgc-gremlin's            */
 /* transcription of the processor card logic, sections 2.2-2.5).       */
 /* ------------------------------------------------------------------ */
+static unsigned gap_reads = 4;  /* port reads before each board access */
+
 #ifndef PEEKB                   /* (a host test harness may supply these) */
 static u8 far *win;
 #ifdef __TURBOC__
@@ -72,7 +75,15 @@ static u8 far *win;
 #else
 #define PORT61()    inp(0x61)
 #endif
-#define GAP()       ((void)PORT61(), (void)PORT61())
+
+static void gap_wait(void)
+{
+    unsigned i;
+    for (i = 0; i < gap_reads; ++i)
+        (void)PORT61();
+}
+
+#define GAP()       gap_wait()
 #define SETWIN(seg) (win = (u8 far *)((u32)(seg) << 16))
 #define PEEKB(o)    (GAP(), ((volatile u8 far *)win)[o])
 #define POKEB(o, v) (GAP(), ((volatile u8 far *)win)[o] = (u8)(v))
@@ -198,30 +209,48 @@ static u8 pgc_display;          /* display shown at startup (DISPLA) */
  * GAP above): a byte written is read back, and written again if it did
  * not stick; a byte read is read again until two reads agree.  The
  * repeats are counted, and reported by -d and -v. */
-static unsigned long bus_retries;
+static unsigned long bus_retries;      /* writes that did not read back */
+static unsigned long read_changes;     /* reads that differed (the board
+                                        * also moves its own pointers) */
+static unsigned bad_n;          /* -d: the first failed writes */
+static u16 bad_at[8];
+static u8 bad_want[8], bad_got[8];
 
+/* A byte from the board: the same value three reads in a row, since a
+ * failed read can return the same rubbish twice. */
 static u8 pgc_get(unsigned o)
 {
     u8 a = PEEKB(o), b;
-    int i;
-    for (i = 0; i < 8; ++i) {
+    int i, same = 1;
+    for (i = 0; i < 16 && same < 3; ++i) {
         b = PEEKB(o);
-        if (a == b)
-            return a;
-        a = b;
-        ++bus_retries;
+        if (b == a)
+            ++same;
+        else {
+            ++read_changes;
+            a = b;
+            same = 1;
+        }
     }
     return a;
 }
 
+/* A byte to the board: written until it reads back twice. */
 static void pgc_set(unsigned o, unsigned v)
 {
+    u8 b;
     int i;
-    for (i = 0; i < 4; ++i) {
+    for (i = 0; i < 8; ++i) {
         POKEB(o, v);
-        if (PEEKB(o) == (u8)v)
+        b = PEEKB(o);
+        if (b == (u8)v && PEEKB(o) == (u8)v)
             return;
         ++bus_retries;
+        if (bad_n < 8) {
+            bad_at[bad_n] = (u16)o;
+            bad_want[bad_n] = (u8)v;
+            bad_got[bad_n++] = b;
+        }
     }
 }
 
@@ -380,8 +409,8 @@ static int pgc_restart(unsigned flag, unsigned ticks)
 {
     u8 old = pgc_get(flag);
     int done;
-    POKEB(flag, 1);
-    done = pgc_flag_clears(flag, ticks);
+    pgc_set(flag, 1);           /* (the board clears it at a vertical */
+    done = pgc_flag_clears(flag, ticks);        /* interrupt, not at once) */
     note(done ? "  %s restart done after %u ticks\n"
               : "  no %s restart after %u ticks\n",
          flag == P_COLD ? "cold" : "warm", tick_count);
@@ -431,11 +460,18 @@ static int pgc_try(unsigned seg)
             goto give_up;
         }
     }
-    /* A warm restart stops any command list or DMA left running and
-     * resets the ring pointers; on a PG-640A it also ends Self-test B,
-     * which otherwise keeps exercising the rings and ignores commands.
-     * The board clears the flag when done.  Give a board that did so
-     * longer to answer. */
+    /* If it does not answer: a warm restart stops any command list or
+     * DMA left running and resets the ring pointers; on a PG-640A it also
+     * ends Self-test B, which otherwise keeps exercising the rings and
+     * ignores commands.  The board clears the flag when done.  Give a
+     * board that did so longer to answer. */
+    /* A board left in order answers at once.  Restarting it anyway would
+     * be risky: the firmware acts on a restart flag at a vertical
+     * interrupt, and if a failed read made the flag look cleared too
+     * soon, the restart could land in the middle of the commands that
+     * follow. */
+    if (pgc_hello(SECONDS(2)))
+        goto found;
     restarted = pgc_restart(P_WARM, SECONDS(2));
     pgc_discard();
     if (pgc_hello(restarted ? SECONDS(10) : SECONDS(2)))
@@ -599,12 +635,17 @@ static void pgc_close(void)
         wait_start();
         while (!dead && pgc_get(P_CMD_R) != pgc_w && !wait_over(SECONDS(2)))
             pgc_errors();
+        /* The firmware finishes a display switch over the next frames
+         * (LUT, then display mode): leave it time to do so. */
+        wait_start();
+        while (!wait_over(3))
+            ;
     }
     if (dead && pgc_showing) {
         /* Contact was lost with the board's picture on show, so the PC's
          * text cannot be seen.  A cold restart makes the board start
          * afresh, as at power-up, back on the emulator display. */
-        POKEB(P_COLD, 1);
+        pgc_set(P_COLD, 1);
         pgc_reset = pgc_flag_clears(P_COLD, SECONDS(10));
     }
     pgc_set(P_ERREN, pgc_erren);
@@ -2292,6 +2333,11 @@ int main(int argc, char **argv)
         return 1;
     }
     setvbuf(fp, NULL, _IOFBF, 4096);
+    if (getenv("PGCWAIT") != NULL) {     /* port reads before each access */
+        gap_reads = (unsigned)atoi(getenv("PGCWAIT"));
+        if (gap_reads < 1 || gap_reads > 1000)
+            gap_reads = 4;
+    }
     note("PGCIMG " VERSION ": diagnosing %s\n", name);
     for (i = 0; i < 4; ++i)
         m[i] = get8();
@@ -2334,8 +2380,13 @@ int main(int argc, char **argv)
         err = "the board stopped answering";
     if (pgc_reset)
         puts("pgcimg: the board was restarted to bring back the text display");
-    if (opt_debug)
-        printf("%lu bus retries (accesses repeated because they failed)\n", bus_retries);
+    if (opt_debug) {
+        printf("%lu bus retries (writes that did not read back), %lu reads "
+               "that changed, PGCWAIT %u\n", bus_retries, read_changes, gap_reads);
+        for (i = 0; i < (int)bad_n; ++i)
+            printf("  wrote %02X at %03Xh, read back %02X\n",
+                   bad_want[i], bad_at[i], bad_got[i]);
+    }
     if (err == NULL && board == NONE)
         err = "no board found";
     if (err != NULL) {
