@@ -42,7 +42,7 @@ typedef unsigned long u32;
 /* Major.minor.patch: the patch number goes up with every pushed code
  * change, and after 99 the minor number goes up instead (0.1.99 is
  * followed by 0.2.0). */
-#define VERSION "0.1.17"
+#define VERSION "0.1.18"
 
 #define MAXSCR 2048             /* the largest screen side handled */
 #define MAXW 16000U             /* widest picture: an RGB row fits 64 KB */
@@ -98,6 +98,7 @@ static void gap_wait(void)
  * an 8-bit board the PC would split them into two back-to-back cycles. */
 #define RAW_PEEKB(o)    (((volatile u8 far *)win)[o])     /* (no spacing) */
 #define RAW_POKEB(o, v) (((volatile u8 far *)win)[o] = (u8)(v))
+#define RAW_POKEW(o, v) (*(volatile u16 far *)(win + (o)) = (u16)(v))
 #define PEEKW(o)    (GAP(), *(volatile u16 far *)(win + (o)))
 #define POKEW(o, v) (GAP(), *(volatile u16 far *)(win + (o)) = (u16)(v))
 /* The BIOS tick count at 0040:006Ch, and its low byte. */
@@ -107,6 +108,7 @@ static void gap_wait(void)
 #ifndef RAW_PEEKB
 #define RAW_PEEKB(o)    PEEKB(o)
 #define RAW_POKEB(o, v) POKEB(o, v)
+#define RAW_POKEW(o, v) POKEW(o, v)
 #endif
 /* The spacing, written out where speed matters (gap_wait is a call). */
 #define GAPS() do { unsigned g_; for (g_ = gap_reads; g_ != 0; --g_) \
@@ -1344,28 +1346,41 @@ static void ls_errors(void)
     }
 }
 
-static void ls_word(unsigned w)
+/* Room for n more words in the command FIFO, waiting for it if need be.
+ * The FIFO count is only read when the words known to be free run out,
+ * since each read of the GSP's memory interrupts the GSP. */
+static int ls_reserve(unsigned n)
 {
     unsigned used;
     if (dead)
-        return;
-    if (ls_room == 0) {
-        wait_start();
-        for (;;) {
-            used = ls_gsp(L_WCOUNT);
-            if (used < L_WORDS) {
-                ls_room = L_WORDS - used;
-                break;
-            }
-            ls_errors();
-            if (wait_over(SECONDS(10))) {
-                dead = 1;
-                return;
-            }
+        return 0;
+    if (ls_room >= n)
+        return 1;
+    wait_start();
+    for (;;) {
+        used = ls_gsp(L_WCOUNT);
+        if (used <= L_WORDS - n) {
+            ls_room = L_WORDS - used;
+            return 1;
+        }
+        ls_errors();
+        if (wait_over(SECONDS(10))) {
+            dead = 1;
+            return 0;
         }
     }
-    POKEW(L_FIFO, w);
-    --ls_room;
+}
+
+/* Command words go into the FIFO back to back, with no spacing, as
+ * Matrox's own library sends them (IOPUTBUF.ASM: REP MOVSW): the FIFO
+ * is the LIB Shell board's own hardware, not the IBM PGC's shared
+ * memory. */
+static void ls_word(unsigned w)
+{
+    if (ls_reserve(1)) {
+        RAW_POKEW(L_FIFO, w);
+        --ls_room;
+    }
 }
 
 static int ls_read(u16 *buf, unsigned n)
@@ -1564,18 +1579,23 @@ static void ls_start(unsigned bg)
 
 /* LSWRRST left top right bottom: rows top to bottom, two pixels a word,
  * the first in the low byte. */
+/* LSWRRST for one row: room for the whole command first, then its words
+ * in one tight loop (a row is at most 1029 words of the 4096). */
 static void ls_row(unsigned y, unsigned x, const u8 *p, unsigned n)
 {
-    unsigned i;
-    ls_word(0x001F);
-    ls_word(x);
-    ls_word(y);
-    ls_word(x + n - 1);
-    ls_word(y);
+    unsigned i, words = 5 + (n + 1) / 2;
+    if (!ls_reserve(words))
+        return;
+    RAW_POKEW(L_FIFO, 0x001F);
+    RAW_POKEW(L_FIFO, x);
+    RAW_POKEW(L_FIFO, y);
+    RAW_POKEW(L_FIFO, x + n - 1);
+    RAW_POKEW(L_FIFO, y);
     for (i = 0; i + 1 < n; i += 2)
-        ls_word(p[i] | (p[i + 1] << 8));
+        RAW_POKEW(L_FIFO, p[i] | (p[i + 1] << 8));
     if (i < n)
-        ls_word(p[i]);
+        RAW_POKEW(L_FIFO, p[i]);
+    ls_room -= words;
 }
 
 static void ls_close(void)

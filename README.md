@@ -28,8 +28,8 @@ at power-up, without switching the PC off.
 
 ## Download
 
-[downloads/pgcimg-0.1.17.zip](downloads/pgcimg-0.1.17.zip) holds `pgcimg.exe`
-0.1.17, built with OpenWatcom as described under [Building](#building), and
+[downloads/pgcimg-0.1.18.zip](downloads/pgcimg-0.1.18.zip) holds `pgcimg.exe`
+0.1.18, built with OpenWatcom as described under [Building](#building), and
 the license. Unzip it on the DOS machine (PKUNZIP 2.04g or later, or any
 unzip) and run `pgcimg`.
 
@@ -56,6 +56,17 @@ reports (640 × 480 to 2048 × 2048).
   environment as for Matrox's own programs, for example `set PG1281=0xCE00`.
   PGCIMG writes rows with `LSWRRST` and restores the board's colour table and
   adapter emulation (`LSEMULEN`) at the end.
+
+  `LSWRRST` is the densest way the LIB Shell Command Reference documents:
+  two pixels in each 16-bit word of the command FIFO. The others do not
+  help here. `LSRLWRRST` sends one word per run of one colour, which only
+  pays for long runs, not dithered photos. The bit map storage areas
+  (`lscbm`, `lscpbmms`) copy within the board, so the pixels must cross
+  the bus first anyway. What does matter is how the words are sent.
+  Matrox's own library (`IOPUTBUF.ASM`) writes them to the FIFO back to
+  back, with no spacing, and reads the FIFO count only when it may be full.
+  PGCIMG does the same: it makes room for a whole row, then writes its
+  words in one tight loop.
 
 ### Hardware notes
 
