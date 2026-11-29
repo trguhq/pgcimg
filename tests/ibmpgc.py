@@ -37,7 +37,8 @@ emulator is on show, as when a warm restart cuts a display switch short),
 --shadow ro|rw
 (BIOS shadowing of C0000h-C7FFFh: reads from a stale copy, writes lost too
 with rw), --mips (PC speed, default 5: a 386), --seconds (give up after this
-much simulated time).
+much simulated time), --log FILE (the program's standard output is sent to
+FILE, as with "> FILE" in DOS; the screen and the file are shown at the end).
 
 Copyright (c) 2026 trguhq.  The PGC hardware model is adapted from
 pgc-gremlin's verilog/pgc_trace.py, which is licensed under the Creative
@@ -68,6 +69,7 @@ ap.add_argument("--desync", action="store_true")
 ap.add_argument("--shadow", choices=("ro", "rw"))
 ap.add_argument("--mips", type=float, default=5.0)
 ap.add_argument("--seconds", type=float, default=120.0)
+ap.add_argument("--log")
 ap.add_argument("--out")
 ap.add_argument("program")
 ap.add_argument("args", nargs=argparse.REMAINDER)
@@ -213,7 +215,8 @@ if a.desync:                            # the firmware believes its picture
 shadow = bytearray(pg.mem_read(0x28000, 0x400))  # what a BIOS shadow would hold
 
 # ------------------------------------------------------------------- the PC
-H = {"time": 0.0, "exit": None, "tick": 0, "accesses": 0, "keys": 0, "last": -1.0, "cut": 0}
+H = {"time": 0.0, "exit": None, "tick": 0, "accesses": 0, "keys": 0, "last": -1.0, "cut": 0,
+     "screen": "", "commits": 0}
 
 
 def advance(us, pgc_runs=True):
@@ -358,9 +361,12 @@ def dos(ah):
     elif ah == 0x49:                                # free
         blocks.pop(es, None); carry(False)
     elif ah == 0x44:                                # IOCTL
-        if al == 0:
-            w(UC_X86_REG_DX, 0x80D3 if bx < 5 else 0x0002)
+        if al == 0:                                 # (--log: handle 1 is a file)
+            w(UC_X86_REG_DX, 0x80D3 if bx < 5 and not (a.log and bx == 1) else 0x0002)
         carry(False)
+    elif ah == 0x45:                                # duplicate a handle
+        dups[nexth[0]] = bx
+        carry(False, nexth[0]); nexth[0] += 1
     elif ah == 0x3D:                                # open
         name = asciiz(ds, dx).replace("\\", "/").split("/")[-1].upper()
         hits = [n for n in os.listdir(".") if n.upper() == name]
@@ -369,6 +375,8 @@ def dos(ah):
         files[nexth[0]] = open(hits[0], "rb")
         carry(False, nexth[0]); nexth[0] += 1
     elif ah == 0x3E:                                # close
+        if dups.pop(bx, None) is not None:          # (the log is up to date)
+            H["commits"] += 1; carry(False); return
         f = files.pop(bx, None)
         if f: f.close()
         carry(False)
@@ -377,7 +385,12 @@ def dos(ah):
         pc.mem_write(ds * 16 + dx, b); carry(False, len(b))
     elif ah == 0x40:                                # write
         b = bytes(pc.mem_read(ds * 16 + dx, cx))
-        if bx in (1, 2):
+        if bx == 1 and a.log:                       # stdout sent to a file
+            with open(a.log, "ab") as f:
+                f.write(b)
+        elif a.log:                                 # the screen, shown at the end
+            H["screen"] += b.decode("latin1").replace("\r\n", "\n")
+        elif bx in (1, 2):
             sys.stdout.write(b.decode("latin1").replace("\r\n", "\n"))
             sys.stdout.flush()
         carry(False, cx)
@@ -412,7 +425,7 @@ def intr(u, intno, data):
 
 def run_program(n):
     """Load the program on a fresh PC (the PGC keeps its state) and run it."""
-    global pc, blocks, files, nexth
+    global pc, blocks, files, nexth, dups
     H["exit"], H["keys"] = None, 0
     pc = Uc(UC_ARCH_X86, UC_MODE_16)
     pc.mem_map(0x00000, 0xC6000)
@@ -445,7 +458,7 @@ def run_program(n):
     psp[0x81:0x81 + len(tail) + 1] = tail + b"\r"
     pc.mem_write(PSP * 16, bytes(psp))
     blocks = {PSP: 0xA000 - PSP}            # memory blocks: segment -> paragraphs
-    files, nexth = {}, [5]
+    files, nexth, dups = {}, [5], {}
     pc.hook_add(UC_HOOK_INTR, intr)
     pc.reg_write(UC_X86_REG_DS, PSP); pc.reg_write(UC_X86_REG_ES, PSP)
     pc.reg_write(UC_X86_REG_SS, LOAD + ss0); pc.reg_write(UC_X86_REG_SP, sp0)
@@ -469,8 +482,16 @@ def run_program(n):
 
 
 status = 0
+if a.log:
+    open(a.log, "wb").close()
 for n in range(1, a.runs + 1):
     status = run_program(n)
     if status is None:
         break
+if a.log:                               # --log: what the screen and the file got
+    for line in H["screen"].splitlines():
+        say("screen: " + line)
+    for line in open(a.log, "rb").read().decode("latin1").replace("\r\n", "\n").splitlines():
+        say("log: " + line)
+    say("the log was brought up to date on the disk %d times" % H["commits"])
 sys.exit(2 if status is None else status)

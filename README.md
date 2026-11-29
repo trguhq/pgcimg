@@ -21,8 +21,8 @@ also be written `/c`, `/g` and so on.
 
 ## Download
 
-[downloads/pgcimg-0.1.6.zip](downloads/pgcimg-0.1.6.zip) holds `pgcimg.exe`
-0.1.6, built with OpenWatcom as described under [Building](#building), and
+[downloads/pgcimg-0.1.7.zip](downloads/pgcimg-0.1.7.zip) holds `pgcimg.exe`
+0.1.7, built with OpenWatcom as described under [Building](#building), and
 the license. Unzip it on the DOS machine (PKUNZIP 2.04g or later, or any
 unzip) and run `pgcimg`.
 
@@ -68,17 +68,24 @@ PGC (see Credits).
   time can therefore be ended at once without reaching the board's RAM: the
   write is lost, or the read returns rubbish. An XT never makes two accesses
   that close together, but a 386 does. PGCIMG therefore makes ISA I/O cycles
-  (four reads of port 61h) before every access to the board. That costs
-  about a second for a full screen. To try another number, from 1 to 1000,
-  set it in the environment, for example `set PGCWAIT=16`.
-- In case an access still fails, every byte written to the IBM PGC must read
-  back correctly twice, or it is written again. Every byte read must read
-  the same three times in a row. `-v` reports the writes that had to be
-  repeated as "bus retries"; `-d` also shows the first few and what came
-  back. More than a handful means the board and the PC's bus do not get on.
-  Try a larger `PGCWAIT`; if that does not help, the bus timing is the
-  cause: lower the ISA bus clock to about 8 MHz, add wait states for 8-bit
-  memory cycles, or turn off "fast" bus options in the BIOS setup.
+  (reads of port 61h) before every access to the board. It starts with four
+  of them, or the number in the environment variable `PGCWAIT` (1 to 1000,
+  for example `set PGCWAIT=16`).
+- Every byte written to the IBM PGC must read back correctly twice, or it is
+  written again, and every byte read must read the same three times in a
+  row. A write that did not stick means the accesses are too close together
+  for this PC, so PGCIMG raises the spacing by a quarter each time, up to 64
+  reads (it never lowers it). It settles at what the PC needs; on an XT it
+  stays where it started. (On one 386 with an IBM PGC, `PGCWAIT=32` worked
+  where the old fixed four did not.) The first reads of the board, before
+  the spacing is known, use 64.
+- `-v` reports the writes that had to be repeated ("bus retries") and the
+  final spacing; `-d` also shows each rise and the first few failed writes
+  with what came back. A handful of retries is normal on a fast PC. If the
+  spacing ends at 64 and the retries keep counting, more spacing does not
+  help: the bus timing is the cause. Lower the ISA bus clock to about 8 MHz,
+  add wait states for 8-bit memory cycles, or turn off "fast" bus options in
+  the BIOS setup.
 - If the board stops answering while its picture is on show, PGCIMG sets the
   cold restart flag. The board then starts afresh on the emulator display,
   so the PC's text comes back without a reboot, and PGCIMG says so. (A PC
@@ -113,8 +120,13 @@ PGC (see Credits).
 ### If PGCIMG seems to hang
 
 Looking for a board that does not answer can take from a few seconds to about
-half a minute. If it takes more than two seconds, PGCIMG prints "waiting for the board
-at C600:0000...". It then says "no board found" or shows the picture.
+a minute. If it takes more than two seconds, PGCIMG prints "waiting for the
+board at C600:0000 (Esc gives up)...". It then says "no board found" or shows
+the picture. Esc or Ctrl-C stops the search.
+
+Once the picture is on show, PGCIMG waits for a key. If the screen stays on
+the PC's text but PGCIMG does not return, press a key: it then restores the
+board and returns to DOS.
 
 To see where it stops, run it with `-d`, for example `pgcimg -d picture.bmp`.
 It reports each step as it happens:
@@ -126,8 +138,10 @@ It reports each step as it happens:
 
 On a PGC that is also the PC's only display, the text disappears when PGCIMG
 switches to the picture. To keep all of it, send it to a file:
-`pgcimg -d picture.bmp > pgclog.txt`. The file is complete once PGCIMG has
-returned to DOS.
+`pgcimg -d picture.bmp > pgclog.txt`. The messages still appear on the
+screen as well. The file is saved to disk after each line, so it keeps
+everything up to the point where PGCIMG stopped, even if the PC had to be
+restarted.
 
 To check, without PGCIMG, that the PC really reaches the board, use DEBUG:
 
@@ -305,7 +319,7 @@ The ROMs are IBM copyright and are not included: `6137323.u44` (CRC32
 - **The PGC's 8088** runs the 1984 firmware and shares its 2 KB RAM with the
   PC at C6000h.
 
-The tests run `pgcimg.exe` on it eight times:
+The tests run `pgcimg.exe` on it ten times:
 
 - **A normal run:** it must find the IBM PGC and draw exactly the expected
   screen, then restore the emulator display.
@@ -314,6 +328,11 @@ The tests run `pgcimg.exe` on it eight times:
   still be exact.
 - **Two runs in a row (`--runs 2`):** the second, on the board as the first
   left it, must also succeed.
+- **A PC that needs more spacing (`--race 12000`):** accesses less than
+  12 µs apart are cut short. The spacing must rise from 4 to 14 port reads,
+  and the screen must still be exact.
+- **Output sent to a file (`--log`):** the `-d` messages must reach both the
+  file and the screen.
 - **Unreliable accesses (`--flaky 50`):** every 50th access is cut short
   anyway. The checked accesses must still give the exact screen.
 - **A board left in the middle of a command (`--stuck`):** it must recover.
@@ -331,13 +350,13 @@ python3 tests/ibmpgc.py --roms pgc_roms --emu --out screen.ppm pgcimg.exe -d pic
 
 The OpenWatcom build of `pgcimg.c` compiles without warnings.
 
-PGCIMG has not yet been tried on real hardware. Things to confirm there:
+On real hardware, PGCIMG has so far been tried on a 386 with an IBM PGC. It
+finds the board and shows pictures once the spacing is large enough (the
+reason it now adjusts itself). Still to be confirmed:
 
-- the board is found and identified;
-- the pause between polls is long enough on a fast PC;
-- Matrox's `LUTX` colours;
+- the Matrox boards, and Matrox's `LUTX` colours;
 - `LSWRRST` on the PG Series 1;
-- the colour table and display are restored at the end.
+- an XT, where the spacing should never need to rise.
 
 ## Versions
 

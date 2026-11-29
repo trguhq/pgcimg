@@ -33,6 +33,7 @@
 #include <signal.h>
 #include <conio.h>
 #include <dos.h>
+#include <io.h>
 
 typedef unsigned char u8;
 typedef unsigned short u16;     /* 16 bits with every DOS compiler */
@@ -41,7 +42,7 @@ typedef unsigned long u32;
 /* Major.minor.patch: the patch number goes up with every pushed code
  * change, and after 99 the minor number goes up instead (0.1.99 is
  * followed by 0.2.0). */
-#define VERSION "0.1.6"
+#define VERSION "0.1.7"
 
 #define MAXSCR 2048             /* the largest screen side handled */
 #define MAXW 16000U             /* widest picture: an RGB row fits 64 KB */
@@ -55,18 +56,21 @@ typedef unsigned long u32;
 /*                                                                     */
 /* Every access is preceded by a few reads of port 61h (system control */
 /* port B; reading it changes nothing): ISA I/O cycles that keep       */
-/* accesses microseconds apart (4 reads, or the number in the          */
-/* environment variable PGCWAIT, from 1 to 1000).  The IBM PGC needs   */
-/* that: each host access holds its 8088 off the bus (HOLD), and after */
-/* one ends the board takes a few hundred nanoseconds to give the bus  */
-/* back to its 8088 before it can be held again.  Its host FPLA judges */
-/* an access by the 8088's HOLDA alone, so an access arriving in that  */
-/* window can be ended at once, without reaching the board's RAM: the  */
-/* write is lost, or the read returns rubbish.  An XT never makes two  */
-/* accesses that close together; a 386 does (pgc-gremlin's            */
-/* transcription of the processor card logic, sections 2.2-2.5).       */
+/* accesses microseconds apart: 4 reads to start with, or the number   */
+/* in the environment variable PGCWAIT (1 to 1000), raised whenever an */
+/* access fails (see pgc_set).  The IBM PGC needs that: each host      */
+/* access holds its 8088 off the bus (HOLD), and after one ends the    */
+/* board takes a few hundred nanoseconds to give the bus back to its   */
+/* 8088 before it can be held again.  Its host FPLA judges an access   */
+/* by the 8088's HOLDA alone, so an access arriving in that window can */
+/* be ended at once, without reaching the board's RAM: the write is    */
+/* lost, or the read returns rubbish.  An XT never makes two accesses  */
+/* that close together; a 386 does (pgc-gremlin's transcription of the */
+/* processor card logic, sections 2.2-2.5).                            */
 /* ------------------------------------------------------------------ */
 static unsigned gap_reads = 4;  /* port reads before each board access */
+static unsigned gap_first = 4;  /* the number it started at */
+#define GAP_MAX 64              /* the most it is raised to */
 
 #ifndef PEEKB                   /* (a host test harness may supply these) */
 static u8 far *win;
@@ -110,6 +114,34 @@ static void io_pause(void)
         (void)PORT61();
 }
 
+/* Messages go to the standard output.  When that is a file (pgcimg -d
+ * picture > log.txt) they go to the screen as well, through the standard
+ * error, so that nothing is hidden; and the file is brought up to date
+ * on the disk after each line (closing a duplicate of its handle does
+ * that from DOS 2 on), so a log survives a PC that has to be restarted. */
+static int tee;                 /* the standard output is a file */
+static char msg[400];           /* (every message is shorter) */
+
+static void say_msg(void)
+{
+    fputs(msg, stdout);
+    fflush(stdout);
+    if (tee) {
+        fputs(msg, stderr);
+        if (strpbrk(msg, "\r\n") != NULL)
+            close(dup(fileno(stdout)));
+    }
+}
+
+static void say(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    vsprintf(msg, fmt, ap);
+    va_end(ap);
+    say_msg();
+}
+
 /* -d: report each step as it happens, so a problem with real hardware
  * can be traced.  Messages appear before the board's picture replaces
  * the text screen. */
@@ -121,15 +153,33 @@ static void note(const char *fmt, ...)
     if (!opt_debug)
         return;
     va_start(ap, fmt);
-    vprintf(fmt, ap);
+    vsprintf(msg, fmt, ap);
     va_end(ap);
-    fflush(stdout);
+    say_msg();
+}
+
+static int stop;                /* stop decoding: done, error or abort */
+static volatile int quit;       /* the user pressed Esc or Ctrl-C */
+
+static void check_keys(void)
+{
+    int c;
+    while (kbhit()) {
+        c = getch();
+        if (c == 27 || c == 3)
+            quit = 1;
+        else if (c == 0 || c == 0xE0)
+            (void)getch();
+    }
+    if (quit)
+        stop = 1;
 }
 
 /* Timeouts count changes of the BIOS tick, so they work at any CPU speed
  * and a midnight wrap is just one more tick. */
 static u8 tick_last;
 static unsigned tick_count;
+static int looking;             /* looking for a board: Esc gives up */
 static unsigned probing;        /* segment being probed, for the notice */
 
 static void wait_start(void)
@@ -138,7 +188,8 @@ static void wait_start(void)
     tick_count = 0;
 }
 
-/* Pause, then report whether 'ticks' timer ticks have passed. */
+/* Pause, then report whether 'ticks' timer ticks have passed (or, while
+ * looking for a board, whether Esc was pressed). */
 static int wait_over(unsigned ticks)
 {
     u8 t;
@@ -146,15 +197,19 @@ static int wait_over(unsigned ticks)
     t = BIOSTICK();
     if (t != tick_last) {
         tick_last = t;
-        /* Say so when looking for the board takes a while, so that a
-         * slow or absent board does not look like a hang. */
-        if (++tick_count == SECONDS(2) && probing) {
-            printf("pgcimg: waiting for the board at %04X:0000...\n", probing);
-            fflush(stdout);
-            probing = 0;
+        ++tick_count;
+        if (looking) {
+            /* Say so when looking for the board takes a while, so that
+             * a slow or absent board does not look like a hang. */
+            if (tick_count == SECONDS(2) && probing) {
+                say("pgcimg: waiting for the board at %04X:0000 "
+                    "(Esc gives up)...\n", probing);
+                probing = 0;
+            }
+            check_keys();
         }
     }
-    return tick_count >= ticks;
+    return tick_count >= ticks || (looking && quit);
 }
 
 /* What was found. */
@@ -207,7 +262,7 @@ static u8 pgc_display;          /* display shown at startup (DISPLA) */
 
 /* Board accesses that check themselves, against accesses cut short (see
  * GAP above): a byte written is read back, and written again if it did
- * not stick; a byte read is read again until two reads agree.  The
+ * not stick; a byte read is read again until three reads agree.  The
  * repeats are counted, and reported by -d and -v. */
 static unsigned long bus_retries;      /* writes that did not read back */
 static unsigned long read_changes;     /* reads that differed (the board
@@ -235,12 +290,16 @@ static u8 pgc_get(unsigned o)
     return a;
 }
 
-/* A byte to the board: written until it reads back twice. */
+/* A byte to the board: written until it reads back twice.  A write
+ * that did not stick means accesses are too close together for this PC
+ * and board, so the spacing goes up by a quarter each time, up to
+ * GAP_MAX port reads: it settles at what the PC needs, and on a PC that
+ * needs none (an XT) it stays where it started. */
 static void pgc_set(unsigned o, unsigned v)
 {
     u8 b;
     int i;
-    for (i = 0; i < 8; ++i) {
+    for (i = 0; i < 16; ++i) {
         POKEB(o, v);
         b = PEEKB(o);
         if (b == (u8)v && PEEKB(o) == (u8)v)
@@ -250,6 +309,13 @@ static void pgc_set(unsigned o, unsigned v)
             bad_at[bad_n] = (u16)o;
             bad_want[bad_n] = (u8)v;
             bad_got[bad_n++] = b;
+        }
+        if (gap_reads < GAP_MAX) {
+            gap_reads += gap_reads / 4 + 1;
+            if (gap_reads > GAP_MAX)
+                gap_reads = GAP_MAX;
+            note("  [a write at %03Xh did not stick: spacing raised to %u]\n",
+                 o, gap_reads);
         }
     }
 }
@@ -430,15 +496,23 @@ static int pgc_try(unsigned seg)
 {
     u8 erren, r0, r1;
     int restarted;
+    unsigned gap = gap_reads;
 
     SETWIN(seg);
     board_seg = probing = seg;
     note("PGC at %04X:0000\n", seg);
+    /* How much spacing this PC needs is not known yet, so these first
+     * reads have the most: the error enable flag read here is put back
+     * at the end. */
+    if (gap_reads < GAP_MAX)
+        gap_reads = GAP_MAX;
     note_bytes("300-30F", P_CMD_W, 16);
     note_bytes("3F8-3FF", P_TYPE, 8);
-    /* Shared memory must keep what is written to the error enable flag,
-     * which the board itself only reads. */
     erren = pgc_get(P_ERREN);
+    gap_reads = gap;
+    /* Shared memory must keep what is written to the error enable flag,
+     * which the board itself only reads.  (A PC that needs more spacing
+     * gets it here, as these writes fail and are repeated.) */
     pgc_set(P_ERREN, 0);
     r0 = pgc_get(P_ERREN);
     pgc_set(P_ERREN, 1);
@@ -472,10 +546,14 @@ static int pgc_try(unsigned seg)
      * follow. */
     if (pgc_hello(SECONDS(2)))
         goto found;
+    if (quit)
+        goto give_up;
     restarted = pgc_restart(P_WARM, SECONDS(2));
     pgc_discard();
     if (pgc_hello(restarted ? SECONDS(10) : SECONDS(2)))
         goto found;
+    if (quit)
+        goto give_up;
     /* Still no answer: a cold restart starts the board afresh, as at
      * power-up (self-tests, then the emulator display).  The IBM PGC's
      * vertical interrupt checks this flag, so it works even while the
@@ -506,7 +584,7 @@ static int pgc_open(void)
     u8 b[8];
     unsigned type, x1, x2, y1, y2;
 
-    if (!pgc_try(0xC600) && !pgc_try(0xC640))
+    if (!pgc_try(0xC600) && (quit || !pgc_try(0xC640)))
         return 0;
     board = PGC;
     /* The board type byte: the IBM PGC's ROM writes 3; the PG-640A
@@ -862,7 +940,8 @@ static int ls_open(void)
      * the number of LUTs (high byte) and the DAC's bits (low byte). */
     ls_word(0x012F);
     if (!ls_read(sys, 10)) {
-        err = "the LIB Shell board does not answer: is the LIB Shell loaded?";
+        if (!quit)
+            err = "the LIB Shell board does not answer: is the LIB Shell loaded?";
         return 0;
     }
     if (sys[2] < 256 || sys[0] < 640 || sys[0] > MAXSCR ||
@@ -967,13 +1046,13 @@ static void ls_close(void)
 /* ------------------------------------------------------------------ */
 static int board_open(void)
 {
+    int found;
     /* The LIB Shell test goes first: it touches only 318h-31Fh, which
      * a PGC does not use, while the PGC test sends commands. */
-    if (ls_open())
-        return 1;
-    if (board == NONE && pgc_open())
-        return 1;
-    return 0;
+    looking = 1;
+    found = ls_open() || (board == NONE && !quit && pgc_open());
+    looking = 0;
+    return found;
 }
 
 /* Load the LUT, clear the screen to colour bg and show it. */
@@ -1024,8 +1103,6 @@ static const char *img_type = "";
 static u8 pal[768];             /* the LUT: the picture's palette, */
                                 /* a grey ramp or a colour cube */
 static int opt_crop, opt_gray, opt_nodither, opt_verbose;
-static int stop;                /* stop decoding: done, error or abort */
-static volatile int quit;       /* the user pressed Esc or Ctrl-C */
 static int shown;               /* the board is showing the picture */
 
 static int mode;                /* how rows are mapped (below) */
@@ -1071,24 +1148,10 @@ static unsigned luma(const u8 *p)
     return (p[0] * 77U + p[1] * 150U + p[2] * 29U) >> 8;
 }
 
-static void check_keys(void)
-{
-    int c;
-    while (kbhit()) {
-        c = getch();
-        if (c == 27 || c == 3)
-            quit = 1;
-        else if (c == 0 || c == 0xE0)
-            (void)getch();
-    }
-    if (quit)
-        stop = 1;
-}
-
-static int fail(const char *msg)
+static int fail(const char *what)
 {
     if (err == NULL)
-        err = msg;
+        err = what;
     stop = 1;
     return 0;
 }
@@ -1101,7 +1164,8 @@ static int begin(void)
     u32 sw, sh;
 
     if (!board_open())
-        return fail(board != NONE ? "the board does not answer"
+        return fail(quit ? "Esc pressed while looking for the board"
+                    : board != NONE ? "the board does not answer"
                     : pgc_nowrite ? "writes to the PGC's memory do not stick"
                     : "no board found");
     if (fmt == FMT_INDEX) {
@@ -2327,9 +2391,10 @@ int main(int argc, char **argv)
     }
     if (name == NULL)
         usage();
+    tee = !isatty(fileno(stdout));
     fp = fopen(name, "rb");
     if (fp == NULL) {
-        printf("pgcimg: cannot open %s\n", name);
+        say("pgcimg: cannot open %s\n", name);
         return 1;
     }
     setvbuf(fp, NULL, _IOFBF, 4096);
@@ -2338,6 +2403,7 @@ int main(int argc, char **argv)
         if (gap_reads < 1 || gap_reads > 1000)
             gap_reads = 4;
     }
+    gap_first = gap_reads;
     note("PGCIMG " VERSION ": diagnosing %s\n", name);
     for (i = 0; i < 4; ++i)
         m[i] = get8();
@@ -2366,39 +2432,43 @@ int main(int argc, char **argv)
     fclose(fp);
 
     if (opt_verbose) {
-        puts("PGCIMG " VERSION);
+        say("PGCIMG " VERSION "\n");
         if (board != NONE)
-            printf("Board:   %s at %04X:0000, %ux%u, %d-bit LUT, %lu bus retries\n",
-                   board_name, board_seg, scr_w, scr_h, dac8 ? 8 : 4, bus_retries);
+            say("Board:   %s at %04X:0000, %ux%u, %d-bit LUT\n",
+                board_name, board_seg, scr_w, scr_h, dac8 ? 8 : 4);
+        if (board == PGC)
+            say("Bus:     %lu bus retries, spacing %u port reads\n",
+                bus_retries, gap_reads);
         if (shown)
-            printf("Picture: %s %ux%u, shown %ux%u\n",
-                   img_type, img_w, img_h, out_w, out_h);
+            say("Picture: %s %ux%u, shown %ux%u\n",
+                img_type, img_w, img_h, out_w, out_h);
     }
     if (board_err)
-        printf("pgcimg: the board reported error %u\n", board_err);
+        say("pgcimg: the board reported error %u\n", board_err);
     if (err == NULL && dead)
         err = "the board stopped answering";
     if (pgc_reset)
-        puts("pgcimg: the board was restarted to bring back the text display");
+        say("pgcimg: the board was restarted to bring back the text display\n");
     if (opt_debug) {
-        printf("%lu bus retries (writes that did not read back), %lu reads "
-               "that changed, PGCWAIT %u\n", bus_retries, read_changes, gap_reads);
+        say("%lu bus retries (writes that did not read back), %lu reads "
+            "that changed;\nspacing %u port reads (started at %u)\n",
+            bus_retries, read_changes, gap_reads, gap_first);
         for (i = 0; i < (int)bad_n; ++i)
-            printf("  wrote %02X at %03Xh, read back %02X\n",
-                   bad_want[i], bad_at[i], bad_got[i]);
+            say("  wrote %02X at %03Xh, read back %02X\n",
+                bad_want[i], bad_at[i], bad_got[i]);
     }
     if (err == NULL && board == NONE)
         err = "no board found";
     if (err != NULL) {
-        printf("pgcimg: %s: %s\n", name, err);
+        say("pgcimg: %s: %s\n", name, err);
         if (board == NONE && pgc_nowrite)
-            printf("A byte written at %04X:0308 did not read back.  Turn off BIOS shadowing\n"
-                   "and caching of C0000-C7FFF, and keep memory managers off it (for\n"
-                   "EMM386: X=C600-C67F).  A board left stuck by another program\n"
-                   "needs the PC switched off and on.\n", pgc_nowrite);
-        else if (board == NONE)
-            puts("Looked for a LIB Shell board at C600h (or $PG1281) and a PGC "
-                 "at C6000h and C6400h.");
+            say("A byte written at %04X:0308 did not read back.  Turn off BIOS shadowing\n"
+                "and caching of C0000-C7FFF, and keep memory managers off it (for\n"
+                "EMM386: X=C600-C67F).  A board left stuck by another program\n"
+                "needs the PC switched off and on.\n", pgc_nowrite);
+        else if (board == NONE && !quit)
+            say("Looked for a LIB Shell board at C600h (or $PG1281) and a PGC "
+                "at C6000h and C6400h.\n");
         return 1;
     }
     return 0;

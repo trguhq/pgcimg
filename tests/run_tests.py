@@ -38,7 +38,8 @@ SCREENS = {"ibm": (640, 480, 4), "matrox": (640, 480, 8), "pg1280": (1280, 1024,
            "ls": (1280, 1024, 8), "ls4": (1280, 1024, 4)}
 
 # pgcimg.c's hardware access, redirected to tests/simboard.c
-SIM_H = """#define far
+SIM_H = """#define _POSIX_C_SOURCE 200112L
+#define far
 unsigned sim_rd8(unsigned o);
 void sim_wr8(unsigned o, unsigned v);
 unsigned sim_rd16(unsigned o);
@@ -62,6 +63,7 @@ def build(tmp):
     os.makedirs(inc)
     open(os.path.join(inc, "conio.h"), "w").write("int kbhit(void);\nint getch(void);\n")
     open(os.path.join(inc, "dos.h"), "w").write("\n")
+    open(os.path.join(inc, "io.h"), "w").write("#include <unistd.h>\n")
     open(os.path.join(tmp, "sim.h"), "w").write(SIM_H)
     exe = os.path.join(tmp, "pgcimg_sim")
     for san in (["-fsanitize=address,undefined"], []):
@@ -516,6 +518,11 @@ def firmware(roms, exe):
              ["-v", "small.bmp"], ["IBM PGC at C600", "(0 cut short)", "exit 0"]),
             ("firmware: two runs in a row on a fast PC", ["--emu", "--race", "400", "--runs", "2"],
              ["-v", "small.bmp"], ["run 1: exit 0", "run 2: exit 0 at"]),
+            ("firmware: PC that needs more spacing", ["--emu", "--race", "12000", "--out", "fw.ppm"],
+             ["-d", "small.bmp"], ["spacing raised to", "spacing 14 port reads (started at 4)", "exit 0"]),
+            ("firmware: -d sent to a file, also on screen", ["--emu", "--log", "fw.log"],
+             ["-d", "small.bmp"], ["screen: PGCIMG 0.", "screen: Waiting for a key", "log: PGCIMG 0.",
+                                   "log: Waiting for a key", "exit 0"]),
             ("firmware: every 50th access cut short", ["--emu", "--flaky", "50", "--out", "fw.ppm"],
              ["-v", "small.bmp"], ["IBM PGC at C600", "exit 0"]),
             ("firmware: board left mid-command", ["--emu", "--stuck"], ["-d", "small.bmp"],
