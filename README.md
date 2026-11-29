@@ -423,8 +423,8 @@ On real hardware, PGCIMG has so far been tried on a 386:
 - **Matrox PG-640A (PGC):** no failures. 78% of the writes are picture
   bytes sent without a read-back, and PGCIMG hardly ever waits for the
   board. Each write to it takes 43 µs, each read 17 µs. A 640 × 480 photo
-  took 31 s with 0.1.14 (35 s with 0.1.11): about 12 s of it is the writes
-  themselves, which no program can avoid.
+  takes 24 s (35 s with 0.1.11), 19 s of it sending rows; about 12 s of
+  that is the writes themselves, which no program can avoid.
 - **Matrox PG-641 (LIB Shell):** pictures show correctly, and quickly.
 
 Still to be confirmed:
