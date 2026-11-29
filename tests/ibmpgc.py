@@ -1,0 +1,419 @@
+#!/usr/bin/env python3
+"""Run a DOS program on an emulated PC whose IBM PGC runs IBM's firmware.
+
+    python3 tests/ibmpgc.py --roms pgc_roms [options] PGCIMG.EXE [ARGS...]
+
+Two CPUs run on the unicorn emulator (pip install unicorn):
+
+- the PC, in real mode, with a minimal DOS (EXE loader, files, memory,
+  keyboard, console), the BIOS timer tick and port 61h;
+- the PGC's 8088, running the 1984 IBM firmware, with the board hardware
+  that the firmware uses (LUT, display and mode registers, multi-pel write
+  modes, a vertical interrupt every 1/60 s).
+
+The PC reaches the PGC's 2 KB RAM through the communication area at
+C6000h-C63FFh.  While the PC accesses it, the PGC's 8088 is held, as on the
+real board; the PGC runs while the PC executes other instructions and I/O.
+Files the program opens are looked up in the current directory.  The first
+key the program waits for is answered after the board has finished what was
+queued (--out saves the screen at that moment).
+
+The ROMs are IBM copyright and are not included: put 6137323.u44 (CRC32
+f564f342) and 6137322.u43 (5e6cc82f) in the --roms directory.  They match
+MAME's "pgc" ROMs.
+
+Options: --emu (CGA emulator jumper on: the PGC starts as the PC's display),
+--stuck (leave the board inside an unfinished IMAGEW first), --shadow ro|rw
+(BIOS shadowing of C0000h-C7FFFh: reads from a stale copy, writes lost too
+with rw), --mips (PC speed, default 5: a 386), --seconds (give up after this
+much simulated time).
+
+Copyright (c) 2026 trguhq.  The PGC hardware model is adapted from
+pgc-gremlin's verilog/pgc_trace.py, which is licensed under the Creative
+Commons Attribution-ShareAlike 4.0 International License, and so is this
+file.
+"""
+import argparse
+import os
+import struct
+import sys
+from unicorn import (Uc, UcError, UC_ARCH_X86, UC_MODE_16, UC_HOOK_INTR, UC_HOOK_INSN,
+                     UC_HOOK_MEM_WRITE)
+from unicorn.x86_const import (UC_X86_REG_AX, UC_X86_REG_BX, UC_X86_REG_CX, UC_X86_REG_DX,
+                               UC_X86_REG_CS, UC_X86_REG_IP, UC_X86_REG_SP, UC_X86_REG_SS,
+                               UC_X86_REG_DS, UC_X86_REG_ES, UC_X86_REG_EFLAGS,
+                               UC_X86_INS_IN, UC_X86_INS_OUT)
+
+ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+ap.add_argument("--roms", required=True)
+ap.add_argument("--emu", action="store_true")
+ap.add_argument("--stuck", action="store_true")
+ap.add_argument("--shadow", choices=("ro", "rw"))
+ap.add_argument("--mips", type=float, default=5.0)
+ap.add_argument("--seconds", type=float, default=120.0)
+ap.add_argument("--out")
+ap.add_argument("program")
+ap.add_argument("args", nargs=argparse.REMAINDER)
+a = ap.parse_args()
+
+PGC_MIPS = 0.7                          # an 8 MHz 8088: instructions per us
+FRAME = int(PGC_MIPS * 16683)           # instructions per 60 Hz frame
+
+
+def say(*x):
+    print("ibmpgc:", *x)
+    sys.stdout.flush()
+
+
+# ------------------------------------------------------------------ the PGC
+lo = open(os.path.join(a.roms, "6137323.u44"), "rb").read()
+hi = open(os.path.join(a.roms, "6137322.u43"), "rb").read()
+pg = Uc(UC_ARCH_X86, UC_MODE_16)
+pg.mem_map(0x00000, 0x10000)            # ROM: U44 then U43
+pg.mem_write(0, lo + hi)
+pg.mem_map(0x28000, 0x1000)             # 2 KB RAM; the PC sees 28000-283FF
+pg.mem_map(0x80000, 0x80000)            # display memory, 1 KB a line,
+for line in range(512):                 # except U43 at offsets 300-3FF
+    base = 0x80000 + line * 1024 + 0x300
+    pg.mem_write(base, bytes(hi[(base + i) & 0x7FFF] for i in range(0x100)))
+pg.mem_map(0x18000, 0x8000)             # emulator RAM
+P = {"accel": 0, "param": [0] * 16, "lut": bytearray(512), "func": 0,
+     "since_irq": 0, "irq": False, "budget": 0.0, "dead": None}
+
+
+def hw_read(u, off, size, base):
+    addr = base + off
+    v = 0xFF
+    if 0x10000 <= addr < 0x10020:       # state length memory
+        v = P["param"][(addr - 0x10000) >> 1]
+    elif addr == 0x38001:               # bit 7: emulator jumper, bit 4: EM0H
+        v = 0x80 if a.emu else 0xFF
+    elif addr in (0x38000, 0x3C000, 0x3C001):
+        v = 0
+    return v | (v << 8) if size == 2 else v
+
+
+def hw_write(u, off, size, val, base):
+    addr = base + off
+    if 0x10000 <= addr < 0x10020:
+        P["param"][(addr - 0x10000) >> 1] = val & 0xFF
+    if 0x32020 <= addr < 0x32040:       # MODE: multi-pel write mode
+        P["accel"] = (addr - 0x32020) >> 1
+    if 0x30000 <= addr < 0x30200:       # LUT: even byte R<<4|G, odd byte B
+        for i in range(size):
+            P["lut"][addr - 0x30000 + i] = (val >> (8 * i)) & 0xFF
+    if addr == 0x34000:                 # FUNCTION: bit 1 = high-function
+        P["func"] = val & 0xFF
+
+
+for base, size in [(0x10000, 0x1000), (0x30000, 0x10000)]:
+    pg.mmio_map(base, size, hw_read, base, hw_write, base)
+
+
+def vram_w(u, access, addr, size, value, data):
+    """Multi-pel write modes: one CPU write fills several pixels."""
+    if P["accel"] and size == 1:
+        off = addr - 0x80000
+        m = P["accel"]
+        d = bytes([value & 0xFF])
+
+        def fill(s, e):
+            if e > s:
+                pg.mem_write(0x80000 + s, d * (e - s))
+        if m == 1: fill(off, off + 4)
+        elif m == 2: fill(off & ~3, off + 1)
+        elif m == 3: fill(off, (off + 4) & ~3)
+        elif m == 5: fill(off, off + 20)
+        elif m == 9: fill(off - ((off % 1024) % 20), (off + 4) & ~3)
+        elif m == 13: fill(off, (off + 20) - ((off % 1024) + 20) % 20)
+
+
+pg.hook_add(UC_HOOK_MEM_WRITE, vram_w, begin=0x80000, end=0xFFFFF)
+pg.reg_write(UC_X86_REG_CS, 0xF000)     # reset vector
+pg.reg_write(UC_X86_REG_IP, 0xFFF0)
+
+
+def pgc_run(n):
+    """Run the PGC n instructions, with a vertical interrupt each frame."""
+    while n > 0 and P["dead"] is None:
+        k = min(n, FRAME - P["since_irq"])
+        cs, ip = pg.reg_read(UC_X86_REG_CS), pg.reg_read(UC_X86_REG_IP)
+        try:
+            pg.emu_start(cs * 16 + ip, 0xFFFFFF, count=k)
+        except UcError as e:
+            P["dead"] = "%s at %04x:%04x" % (e, pg.reg_read(UC_X86_REG_CS), pg.reg_read(UC_X86_REG_IP))
+            say("PGC firmware stopped:", P["dead"])
+            return
+        n -= k
+        P["since_irq"] += k
+        if P["since_irq"] >= FRAME:
+            P["since_irq"] = 0
+            P["irq"] = True
+        if P["irq"]:
+            fl = pg.reg_read(UC_X86_REG_EFLAGS)
+            if fl & 0x200:
+                cs, ip = pg.reg_read(UC_X86_REG_CS), pg.reg_read(UC_X86_REG_IP)
+                sp, ss = pg.reg_read(UC_X86_REG_SP), pg.reg_read(UC_X86_REG_SS)
+                for w in (fl, cs, ip):
+                    sp = (sp - 2) & 0xFFFF
+                    pg.mem_write(ss * 16 + sp, w.to_bytes(2, "little"))
+                pg.reg_write(UC_X86_REG_SP, sp)
+                pg.reg_write(UC_X86_REG_EFLAGS, fl & ~0x300)
+                vec = pg.mem_read(0x40 * 4, 4)
+                pg.reg_write(UC_X86_REG_CS, int.from_bytes(vec[2:4], "little"))
+                pg.reg_write(UC_X86_REG_IP, int.from_bytes(vec[0:2], "little"))
+                P["irq"] = False
+
+
+def comm(o):
+    return pg.mem_read(0x28000 + (o & 0x3FF), 1)[0]
+
+
+pgc_run(int(PGC_MIPS * 1500000))        # power-up: self-test and start-up
+say("PGC ready: 300-30F", bytes(pg.mem_read(0x28300, 16)).hex(" "),
+    " 3F8-3FF", bytes(pg.mem_read(0x283F8, 8)).hex(" "))
+if a.stuck:                             # an earlier program stopped mid-IMAGEW
+    wp = comm(0x300)
+    for b in (0x43, 0x58, 0x20, 0xD9, 0, 0, 0, 0, 0x7F, 0x02, 0x83, 1, 2, 3, 4):
+        pg.mem_write(0x28000 + wp, bytes([b]))
+        wp = (wp + 1) & 255
+    pg.mem_write(0x28300, bytes([wp]))
+    pgc_run(int(PGC_MIPS * 200000))
+shadow = bytearray(pg.mem_read(0x28000, 0x400))  # what a BIOS shadow would hold
+
+# ------------------------------------------------------------------- the PC
+H = {"time": 0.0, "exit": None, "tick": 0, "accesses": 0, "keys": 0}
+pc = Uc(UC_ARCH_X86, UC_MODE_16)
+pc.mem_map(0x00000, 0xC6000)
+pc.mem_map(0xC7000, 0x100000 - 0xC7000)
+
+
+def advance(us, pgc_runs=True):
+    """Simulated time passes: the PGC runs and the BIOS tick advances."""
+    H["time"] += us
+    if pgc_runs:
+        P["budget"] += us * PGC_MIPS
+        if P["budget"] >= 48:
+            n = int(P["budget"])
+            P["budget"] -= n
+            pgc_run(n)
+    t = int(H["time"] / 54925.0)
+    if t != H["tick"]:
+        H["tick"] = t
+        pc.mem_write(0x46C, struct.pack("<I", t & 0xFFFFFFFF))
+
+
+def comm_read(u, off, size, data):
+    if off >= 0x400:                    # nothing at C6400-C6FFF
+        return 0xFF if size == 1 else 0xFFFF
+    v = 0
+    for i in range(size):               # an 8-bit card: a bus cycle a byte,
+        H["accesses"] += 1              # with the PGC's 8088 held
+        advance(1.0, pgc_runs=False)
+        o = (off + i) & 0x3FF
+        v |= (shadow[o] if a.shadow else comm(o)) << (8 * i)
+    return v
+
+
+def comm_write(u, off, size, value, data):
+    if off >= 0x400:
+        return
+    for i in range(size):
+        H["accesses"] += 1
+        advance(1.0, pgc_runs=False)
+        o, b = (off + i) & 0x3FF, (value >> (8 * i)) & 0xFF
+        if a.shadow == "rw":
+            shadow[o] = b
+        else:
+            pg.mem_write(0x28000 + o, bytes([b]))
+
+
+pc.mmio_map(0xC6000, 0x1000, comm_read, None, comm_write, None)
+
+
+def port_in(u, port, size, data):
+    advance(1.0)                        # an ISA I/O cycle; the PGC runs
+    return 0x20 if port == 0x61 else 0xFF
+
+
+def port_out(u, port, size, value, data):
+    advance(1.0)
+
+
+pc.hook_add(UC_HOOK_INSN, port_in, None, 1, 0, UC_X86_INS_IN)
+pc.hook_add(UC_HOOK_INSN, port_out, None, 1, 0, UC_X86_INS_OUT)
+
+# Load the EXE after a PSP and an environment.
+data = open(a.program, "rb").read()
+(sig, last, pages, nrel, hdrpar, minalloc, maxalloc, ss0, sp0, csum, ip0, cs0,
+ reloff) = struct.unpack("<2sHHHHHHHHHHHH", data[:26])
+img = data[hdrpar * 16:(pages - (1 if last else 0)) * 512 + (last or 512)]
+ENV, PSP = 0x0700, 0x0800
+LOAD = PSP + 0x10
+pc.mem_write(LOAD * 16, img)
+for i in range(nrel):
+    o, s = struct.unpack("<HH", data[reloff + 4 * i:reloff + 4 * i + 4])
+    ad = (LOAD + s) * 16 + o
+    v = struct.unpack("<H", pc.mem_read(ad, 2))[0]
+    pc.mem_write(ad, struct.pack("<H", (v + LOAD) & 0xFFFF))
+env = "".join("%s=%s\0" % kv for kv in (("PATH", "C:\\"), ("COMSPEC", "C:\\COMMAND.COM")) +
+              tuple((k, os.environ[k]) for k in ("PG1281",) if k in os.environ))
+pc.mem_write(ENV * 16, env.encode() + b"\0\1\0C:\\PROGRAM.EXE\0")
+tail = (" " + " ".join(a.args)).encode() if a.args else b""
+psp = bytearray(256)
+psp[0:2] = b"\xCD\x20"
+psp[2:4] = struct.pack("<H", 0xA000)    # first segment after the program
+psp[0x2C:0x2E] = struct.pack("<H", ENV)
+psp[0x80] = len(tail)
+psp[0x81:0x81 + len(tail) + 1] = tail + b"\r"
+pc.mem_write(PSP * 16, bytes(psp))
+blocks = {PSP: 0xA000 - PSP}            # memory blocks: segment -> paragraphs
+files, nexth = {}, [5]
+
+
+def r(reg): return pc.reg_read(reg)
+def w(reg, v): pc.reg_write(reg, v & 0xFFFF)
+
+
+def carry(on, ax=None):
+    fl = r(UC_X86_REG_EFLAGS)
+    pc.reg_write(UC_X86_REG_EFLAGS, (fl | 1) if on else (fl & ~1))
+    if ax is not None:
+        w(UC_X86_REG_AX, ax)
+
+
+def asciiz(seg, off):
+    s, ad = b"", seg * 16 + off
+    while pc.mem_read(ad, 1)[0]:
+        s += bytes(pc.mem_read(ad, 1)); ad += 1
+    return s.decode("latin1")
+
+
+def keypress():
+    """The user looks at the screen, then presses Enter."""
+    H["keys"] += 1
+    if H["keys"] > 1:
+        return
+    for _ in range(4000):               # let the board take what is queued
+        if comm(0x300) == comm(0x301):
+            break
+        pgc_run(int(PGC_MIPS * 5000))
+    pgc_run(int(PGC_MIPS * 100000))
+    say("key pressed at %.1f s; PGC showing %s; 300-30F %s" % (
+        H["time"] / 1e6, "its picture" if P["func"] & 2 else "the emulator",
+        bytes(pg.mem_read(0x28300, 16)).hex(" ")))
+    if a.out:
+        fb = pg.mem_read(0x80000, 0x80000)
+        pal = [bytes(((P["lut"][2 * i] >> 4) * 17, (P["lut"][2 * i] & 15) * 17,
+                      (P["lut"][2 * i + 1] & 15) * 17)) for i in range(256)]
+        with open(a.out, "wb") as f:
+            f.write(b"P6 640 480 255\n")
+            for y in range(480):
+                f.write(b"".join(pal[p] for p in fb[y * 1024:y * 1024 + 640]))
+
+
+def dos(ah):
+    al = r(UC_X86_REG_AX) & 0xFF
+    bx, cx, dx = r(UC_X86_REG_BX), r(UC_X86_REG_CX), r(UC_X86_REG_DX)
+    ds, es = r(UC_X86_REG_DS), r(UC_X86_REG_ES)
+    if ah == 0x30:                                  # version: DOS 5
+        w(UC_X86_REG_AX, 0x0005); w(UC_X86_REG_BX, 0); w(UC_X86_REG_CX, 0)
+    elif ah == 0x25:                                # set vector
+        pc.mem_write(al * 4, struct.pack("<HH", dx, ds))
+    elif ah == 0x35:                                # get vector
+        o, s = struct.unpack("<HH", pc.mem_read(al * 4, 4))
+        w(UC_X86_REG_BX, o); pc.reg_write(UC_X86_REG_ES, s)
+    elif ah == 0x4A:                                # resize block
+        others = [s for s in blocks if s > es]
+        limit = (min(others) if others else 0xA000) - es
+        if bx <= limit:
+            blocks[es] = bx; carry(False)
+        else:
+            blocks[es] = limit; w(UC_X86_REG_BX, limit); carry(True, 8)
+    elif ah == 0x48:                                # allocate
+        ends = sorted((s, s + n) for s, n in blocks.items())
+        found, best = None, 0
+        for i, (s, e) in enumerate(ends):
+            gap = (ends[i + 1][0] if i + 1 < len(ends) else 0xA000) - e
+            if gap >= bx and found is None:
+                found = e
+            best = max(best, gap)
+        if found is not None and bx:
+            blocks[found] = bx; carry(False, found)
+        else:
+            w(UC_X86_REG_BX, best); carry(True, 8)
+    elif ah == 0x49:                                # free
+        blocks.pop(es, None); carry(False)
+    elif ah == 0x44:                                # IOCTL
+        if al == 0:
+            w(UC_X86_REG_DX, 0x80D3 if bx < 5 else 0x0002)
+        carry(False)
+    elif ah == 0x3D:                                # open
+        name = asciiz(ds, dx).replace("\\", "/").split("/")[-1].upper()
+        hits = [n for n in os.listdir(".") if n.upper() == name]
+        if not hits:
+            carry(True, 2); return
+        files[nexth[0]] = open(hits[0], "rb")
+        carry(False, nexth[0]); nexth[0] += 1
+    elif ah == 0x3E:                                # close
+        f = files.pop(bx, None)
+        if f: f.close()
+        carry(False)
+    elif ah == 0x3F:                                # read
+        b = files[bx].read(cx) if bx in files else b""
+        pc.mem_write(ds * 16 + dx, b); carry(False, len(b))
+    elif ah == 0x40:                                # write
+        b = bytes(pc.mem_read(ds * 16 + dx, cx))
+        if bx in (1, 2):
+            sys.stdout.write(b.decode("latin1").replace("\r\n", "\n"))
+            sys.stdout.flush()
+        carry(False, cx)
+    elif ah == 0x42:                                # seek
+        if bx not in files:
+            carry(True, 6); return
+        off = (cx << 16) | dx
+        files[bx].seek(off - (1 << 32) if off & 0x80000000 else off, al)
+        p = files[bx].tell()
+        w(UC_X86_REG_DX, p >> 16); carry(False, p & 0xFFFF)
+    elif ah == 0x0B:                                # key waiting? no
+        w(UC_X86_REG_AX, r(UC_X86_REG_AX) & 0xFF00)
+    elif ah in (0x01, 0x06, 0x07, 0x08):            # read a key: Enter
+        keypress()
+        w(UC_X86_REG_AX, (r(UC_X86_REG_AX) & 0xFF00) | 13)
+    elif ah == 0x4C:                                # exit
+        H["exit"] = al; pc.emu_stop()
+    else:                                           # (others are not needed)
+        carry(True, 1)
+
+
+def intr(u, intno, data):
+    if intno == 0x21:
+        dos(r(UC_X86_REG_AX) >> 8)
+    elif intno == 0x20:
+        H["exit"] = 0; pc.emu_stop()
+    elif intno == 0x16:
+        keypress(); w(UC_X86_REG_AX, 0x1C0D)
+    else:
+        say("unhandled INT %02X AX=%04X" % (intno, r(UC_X86_REG_AX)))
+
+
+pc.hook_add(UC_HOOK_INTR, intr)
+pc.reg_write(UC_X86_REG_DS, PSP); pc.reg_write(UC_X86_REG_ES, PSP)
+pc.reg_write(UC_X86_REG_SS, LOAD + ss0); pc.reg_write(UC_X86_REG_SP, sp0)
+pc.reg_write(UC_X86_REG_CS, LOAD + cs0); pc.reg_write(UC_X86_REG_IP, ip0)
+SLICE = 20000
+while H["exit"] is None and H["time"] < a.seconds * 1e6:
+    try:
+        pc.emu_start(r(UC_X86_REG_CS) * 16 + r(UC_X86_REG_IP), 0x100000, count=SLICE)
+    except UcError as e:
+        say("PC CPU error %s at %04x:%04x" % (e, r(UC_X86_REG_CS), r(UC_X86_REG_IP)))
+        break
+    advance(SLICE / a.mips)
+pgc_run(int(PGC_MIPS * 100000))        # the board's next few frames
+if H["exit"] is None:
+    say("still running after %.0f simulated seconds, at %04x:%04x" %
+        (H["time"] / 1e6, r(UC_X86_REG_CS), r(UC_X86_REG_IP)))
+say("exit %s after %.1f simulated seconds; %d board accesses; PGC showing %s; 300-30F %s" % (
+    H["exit"], H["time"] / 1e6, H["accesses"],
+    "its picture" if P["func"] & 2 else "the emulator", bytes(pg.mem_read(0x28300, 16)).hex(" ")))
+sys.exit(2 if H["exit"] is None else H["exit"])

@@ -208,22 +208,61 @@ OpenWatcom can also cross-build from Linux or Windows with the same `wmake`.
 
 ## Testing
 
-The OpenWatcom build compiles without warnings. The decoders and both board
-interfaces were also tested on a PC host against simulated boards: an IBM PGC
-with a 4-bit table, a Matrox PG-640A and PG-1280, and LIB Shell boards with 8-
-and 4-bit tables. The tests covered every BMP and PNG variant above (output
-exact), JPEG (within the usual ±1 of IDCT rounding), shrinking, cropping, the
-alternate addresses, and boards that do not answer. Every wait loop was checked
-to pause between polls.
+The tests run on a PC host (Linux or similar) and live in `tests`:
 
-The IBM PGC path was also run against IBM's own firmware: the 1984 PGC ROMs
-(not included) on the unicorn CPU emulator, with pgc-gremlin's model of the
-board's hardware. In those runs `pgcimg.exe` itself ran on an emulated DOS PC,
-on the same model of the board's memory, at 386 speed. It found the board,
-switched its display, drew 64 × 48 and 640 × 480 pictures and restored the
-emulator display, including from a board left in the middle of a command. With
-BIOS shadowing of the communication area it reported "no board found" within
-4 seconds.
+| File | What it is |
+| --- | --- |
+| `run_tests.py` | Builds `pgcimg.c` with gcc against simulated boards, makes test pictures, shows them and compares the screens. |
+| `simboard.c` | The simulated boards: IBM PGC (4-bit LUT), Matrox PG-640A and PG-1280 in PGC mode, LIB Shell boards with 8- and 4-bit DACs. |
+| `ibmpgc.py` | Runs a DOS program on an emulated PC whose PGC runs IBM's own firmware. |
+
+```bash
+python3 tests/run_tests.py
+```
+
+The suite needs Python 3 with Pillow, and gcc. ImageMagick's `convert` is
+optional; without it, the tests that need it are skipped.
+
+It checks every BMP and PNG variant listed under Pictures; their screens must
+match exactly. JPEG must match within the usual ±1 of IDCT rounding. It also
+covers shrinking, cropping, grey scale, no dithering, the alternate
+addresses, error messages and boards that do not answer. The simulated boards
+check each command PGCIMG sends, and that every wait pauses between polls.
+Everything is built and written in a temporary directory.
+
+To also run a DOS build on IBM's firmware, install the unicorn CPU emulator
+(`pip install unicorn`). Then give the tests the PGC ROMs and the program:
+
+```bash
+python3 tests/run_tests.py --roms pgc_roms --exe pgcimg.exe
+```
+
+The ROMs are IBM copyright and are not included: `6137323.u44` (CRC32
+`f564f342`) and `6137322.u43` (`5e6cc82f`), the same as MAME's `pgc` set.
+`.gitignore` keeps `pgc_roms/` and ROM files out of the repository.
+
+`ibmpgc.py` emulates two CPUs, with pgc-gremlin's model of the PGC hardware:
+
+- **The PC** runs in real mode with a minimal DOS, the BIOS timer and port
+  61h, at 386 speed by default.
+- **The PGC's 8088** runs the 1984 firmware and shares its 2 KB RAM with the
+  PC at C6000h.
+
+The tests run `pgcimg.exe` on it three times:
+
+- **A normal run:** it must find the IBM PGC and draw exactly the expected
+  screen, then restore the emulator display.
+- **A board left in the middle of a command:** it must recover it.
+- **BIOS shadowing of the communication area:** it must say "waiting for the
+  board" and then "no board found".
+
+To run one case by hand, use the same tool:
+
+```bash
+python3 tests/ibmpgc.py --roms pgc_roms --emu --out screen.ppm pgcimg.exe -d picture.bmp
+```
+
+The OpenWatcom build of `pgcimg.c` compiles without warnings.
 
 PGCIMG has not yet been tried on real hardware. Things to confirm there:
 
@@ -271,7 +310,10 @@ code.
   - pausing between polls on fast machines.
 - **[pgc-gremlin](https://github.com/trguhq/pgc-gremlin)** (trguhq), whose PGC
   version (develop branch) documents the IBM PGC's host interface, firmware and
-  timing from the logic diagrams and the ROM.
+  timing from the logic diagrams and the ROM. Its firmware tracer,
+  `verilog/pgc_trace.py`, provided the PGC hardware model in
+  `tests/ibmpgc.py`, which runs on the
+  [unicorn](https://www.unicorn-engine.org/) CPU emulator.
 - **Manuals:** *IBM Professional Graphics Controller Technical Reference*
   (1984); Matrox *PG-640A User's Manual* (1987); Matrox *LIB Shell Command
   Reference Manual* (1989) and the Matrox PG Series 1 C binding source (1990).
@@ -284,4 +326,6 @@ code.
 ## License
 
 MIT License; see [LICENSE](LICENSE). The PGCBMP notice above covers the parts
-derived from PGCBMP.
+derived from PGCBMP. `tests/ibmpgc.py` adapts pgc-gremlin's `pgc_trace.py` and
+is under that file's license, Creative Commons Attribution-ShareAlike 4.0
+International.
