@@ -21,8 +21,8 @@ also be written `/c`, `/g` and so on.
 
 ## Download
 
-[downloads/pgcimg-0.1.8.zip](downloads/pgcimg-0.1.8.zip) holds `pgcimg.exe`
-0.1.8, built with OpenWatcom as described under [Building](#building), and
+[downloads/pgcimg-0.1.9.zip](downloads/pgcimg-0.1.9.zip) holds `pgcimg.exe`
+0.1.9, built with OpenWatcom as described under [Building](#building), and
 the license. Unzip it on the DOS machine (PKUNZIP 2.04g or later, or any
 unzip) and run `pgcimg`.
 
@@ -68,16 +68,17 @@ PGC (see Credits).
   time can therefore be ended at once without reaching the board's RAM: the
   write is lost, or the read returns rubbish. An XT never makes two accesses
   that close together, but a 386 does. PGCIMG therefore makes ISA I/O cycles
-  (reads of port 61h) before every access to the board: 32 on a fast PC,
-  4 on an XT-class one (PGCIMG times itself against the BIOS clock to tell
-  which). The environment variable `PGCWAIT` (1 to 1000, for example
-  `set PGCWAIT=16`) sets another number, which then stays as it is. Without
-  it, the spacing rises by a quarter, up to 64, whenever one access fails
-  three times in a row. On one 386 with an IBM PGC, 32 works where 4 does
-  not.
-- Even well spaced, some accesses fail on a fast PC: roughly 1 in 150 on that
-  386, even at 64 port reads. PGCIMG checks every access to the IBM PGC so
-  that none of them matters:
+  (reads of port 61h) before every access to the board: two of them. The
+  environment variable `PGCWAIT` (1 to 1000, for example `set PGCWAIT=16`)
+  sets another number, which then stays as it is. Without it, the spacing
+  rises by a quarter, up to 64, if one access fails twelve times in a row,
+  and again every four failures after that. That only happens where
+  accesses are plainly too close.
+- Some accesses fail on a fast PC at any spacing. On one 386 with an IBM
+  PGC, about 1 write in 12 still failed at 64 port reads. More spacing
+  would then only slow every access down, and that 386 was fastest at 2.
+  PGCIMG checks every access to the IBM PGC so that the failures do not
+  matter:
   - Every byte written must read back correctly twice, or it is written
     again, and every byte read must read the same three times in a row.
   - A read that fails returns what is left on the PC's data bus: FFh, or the
@@ -93,12 +94,14 @@ PGC (see Credits).
   - The IBM PGC's screen size is fixed at 640 × 480. Other boards are asked
     twice, since a wrong size would put the whole picture off the screen.
 - `-v` reports the writes that had to be repeated ("bus retries"), the
-  pointers misread, and the final spacing. `-d` also shows each rise, the
-  first few failed writes with what came back, and the first errors the
-  board reports. If the spacing ends at 64 and the retries keep counting,
-  more spacing does not help: the bus timing is the cause. Lower the ISA
-  bus clock to about 8 MHz, add wait states for 8-bit memory cycles, or
-  turn off "fast" bus options in the BIOS setup.
+  pointers misread, the final spacing, and the time taken to read and send
+  the picture. `-d` also shows each rise, the first few failed writes with
+  what came back, and the first errors the board reports. To find the
+  fastest spacing for a PC, try a few `PGCWAIT` values and compare the
+  times. If retries are many at every spacing, the bus timing is the
+  cause. Lowering the ISA bus clock to about 8 MHz, adding wait states for
+  8-bit memory cycles, or turning off "fast" bus options in the BIOS setup
+  may then help.
 - If the board stops answering while its picture is on show, PGCIMG sets the
   cold restart flag. The board then starts afresh on the emulator display,
   so the PC's text comes back without a reboot, and PGCIMG says so. (A PC
@@ -343,11 +346,13 @@ run yet (the tool checks both), and the board must report no errors:
   still be exact.
 - **Two runs in a row (`--runs 2`):** the second, on the board as the first
   left it, must also succeed.
-- **The starting spacing:** 32 port reads on the emulated 386, and 4 on an
-  XT-class PC (`--mips 0.4`), with no retries.
-- **A PC that needs more spacing (`--race 40000`):** accesses less than
-  40 µs apart are cut short. The spacing must rise from 32 to 41 port reads,
-  and the screen must still be exact.
+- **An XT-class PC (`--mips 0.4`):** the spacing must stay at 2, with no
+  retries.
+- **PCs that need more spacing (`--race 3000`, `--race 40000`):** accesses
+  less than 3 or 40 µs apart are cut short. The spacing must rise from 2 to
+  3, or to 47, and the screen must still be exact.
+- **A fifth of all accesses failing at random (`--fail 20`):** the screen
+  must still be exact, and the spacing must stay at 2.
 - **`PGCWAIT=8` (`--env`):** the spacing must stay at 8.
 - **Output sent to a file (`--log`):** the `-d` messages must reach both the
   file and the screen.
@@ -371,14 +376,15 @@ python3 tests/ibmpgc.py --roms pgc_roms --emu --out screen.ppm pgcimg.exe -d pic
 
 The OpenWatcom build of `pgcimg.c` compiles without warnings.
 
-On real hardware, PGCIMG has so far been tried on a 386 with an IBM PGC. It
-finds the board, and shows pictures once the spacing is large enough. On
-that PC some accesses fail at any spacing, which is why every access is
-checked. Still to be confirmed:
+On real hardware, PGCIMG has so far been tried on a 386 with an IBM PGC. Some
+accesses fail there at any spacing, which is why every access is checked;
+with the checks, it shows pictures correctly, fastest at a spacing of 2.
+Still to be confirmed:
 
 - the Matrox boards, and Matrox's `LUTX` colours;
 - `LSWRRST` on the PG Series 1;
-- an XT, where the spacing should never need to rise.
+- an XT, where the spacing should never need to rise;
+- the best spacing on other fast PCs.
 
 ## Versions
 

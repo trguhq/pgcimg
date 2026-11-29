@@ -31,7 +31,8 @@ NS nanoseconds of the previous one is cut short: the write is lost, the read
 returns FFh, as when a fast PC catches the PGC still giving its bus back;
 instruction time is not counted, so this is the harshest case), --flaky N
 (every Nth access is cut short the same way), --burst K (with --flaky, K
-accesses in a row are cut short each time, as while the board is busy), --rubbish ff|random|bus (what
+accesses in a row are cut short each time, as while the board is busy), --fail P
+(each access is cut short with probability P percent), --rubbish ff|random|bus (what
 a read that was cut short returns: FFh, a random byte, or the last value on
 the data bus), --runs N (run the program N
 times in a row; the PGC keeps its state between runs), --desync (the
@@ -75,6 +76,7 @@ ap.add_argument("--nowarm", action="store_true")
 ap.add_argument("--race", type=float, default=0.0)
 ap.add_argument("--flaky", type=int, default=0)
 ap.add_argument("--burst", type=int, default=1)
+ap.add_argument("--fail", type=float, default=0.0)
 ap.add_argument("--runs", type=int, default=1)
 ap.add_argument("--desync", action="store_true")
 ap.add_argument("--shadow", choices=("ro", "rw"))
@@ -255,7 +257,7 @@ def too_soon():
     soon = a.race and (H["time"] - H["last"]) * 1000.0 < a.race
     if a.flaky and H["accesses"] % a.flaky == 0:
         H["burst"] = a.burst                    # this and the next burst-1
-    soon = soon or H["burst"] > 0
+    soon = soon or H["burst"] > 0 or (a.fail and RNG.random() * 100 < a.fail)
     H["burst"] -= 1
     H["cut"] += bool(soon)
     return soon

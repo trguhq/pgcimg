@@ -53,6 +53,7 @@ unsigned sim_port61(void);
 #define PEEKW(o) sim_rd16(o)
 #define POKEW(o, v) sim_wr16((o), (v))
 #define BIOSTICK() ((unsigned char)sim_tick())
+#define BIOSTICKS() ((unsigned long)sim_tick())
 #define PORT61() sim_port61()
 """
 
@@ -518,12 +519,14 @@ def firmware(roms, exe):
              ["-v", "small.bmp"], ["IBM PGC at C600", "(0 cut short)", "exit 0"]),
             ("firmware: two runs in a row on a fast PC", ["--emu", "--race", "400", "--runs", "2"],
              ["-v", "small.bmp"], ["run 1: exit 0", "run 2: exit 0 at"]),
-            ("firmware: fast PC starts at 32 port reads", ["--emu", "--out", "fw.ppm"],
-             ["-d", "small.bmp"], ["spacing 32 port reads (started at 32)", "0 bus retries", "exit 0"]),
-            ("firmware: XT-class PC starts at 4", ["--emu", "--mips", "0.4", "--out", "fw.ppm"],
-             ["-d", "small.bmp"], ["spacing 4 port reads (started at 4)", "0 bus retries", "exit 0"]),
-            ("firmware: PC that needs more spacing", ["--emu", "--race", "40000", "--out", "fw.ppm"],
-             ["-d", "small.bmp"], ["spacing raised to", "spacing 41 port reads (started at 32)", "exit 0"]),
+            ("firmware: XT-class PC", ["--emu", "--mips", "0.4", "--out", "fw.ppm"],
+             ["-d", "small.bmp"], ["spacing 2 port reads (started at 2)", "0 bus retries", "exit 0"]),
+            ("firmware: PC that needs a little more spacing", ["--emu", "--race", "3000", "--out", "fw.ppm"],
+             ["-d", "small.bmp"], ["spacing raised to", "spacing 3 port reads (started at 2)", "exit 0"]),
+            ("firmware: PC that needs much more spacing", ["--emu", "--race", "40000", "--out", "fw.ppm"],
+             ["-d", "small.bmp"], ["spacing raised to", "spacing 47 port reads (started at 2)", "exit 0"]),
+            ("firmware: 20% of accesses fail, random", ["--emu", "--fail", "20", "--rubbish", "random",
+             "--out", "fw.ppm"], ["-v", "small.bmp"], ["spacing 2 port reads", "exit 0"]),
             ("firmware: PGCWAIT fixes the spacing", ["--emu", "--env", "PGCWAIT=8", "--out", "fw.ppm"],
              ["-d", "small.bmp"], ["spacing 8 port reads (started at 8, from PGCWAIT)", "exit 0"]),
             ("firmware: -d sent to a file, also on screen", ["--emu", "--log", "fw.log"],

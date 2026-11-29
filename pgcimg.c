@@ -42,7 +42,7 @@ typedef unsigned long u32;
 /* Major.minor.patch: the patch number goes up with every pushed code
  * change, and after 99 the minor number goes up instead (0.1.99 is
  * followed by 0.2.0). */
-#define VERSION "0.1.8"
+#define VERSION "0.1.9"
 
 #define MAXSCR 2048             /* the largest screen side handled */
 #define MAXW 16000U             /* widest picture: an RGB row fits 64 KB */
@@ -56,9 +56,9 @@ typedef unsigned long u32;
 /*                                                                     */
 /* Every access is preceded by a few reads of port 61h (system control */
 /* port B; reading it changes nothing): ISA I/O cycles that keep       */
-/* accesses microseconds apart: 4 reads to start with, or the number   */
-/* in the environment variable PGCWAIT (1 to 1000), raised whenever an */
-/* access fails (see pgc_set).  The IBM PGC needs that: each host      */
+/* accesses microseconds apart: 2 reads to start with, or the number   */
+/* in the environment variable PGCWAIT (1 to 1000), raised if accesses */
+/* keep failing (see slower).  The IBM PGC needs that: each host       */
 /* access holds its 8088 off the bus (HOLD), and after one ends the    */
 /* board takes a few hundred nanoseconds to give the bus back to its   */
 /* 8088 before it can be held again.  Its host FPLA judges an access   */
@@ -68,8 +68,8 @@ typedef unsigned long u32;
 /* that close together; a 386 does (pgc-gremlin's transcription of the */
 /* processor card logic, sections 2.2-2.5).                            */
 /* ------------------------------------------------------------------ */
-static unsigned gap_reads = 4;  /* port reads before each board access */
-static unsigned gap_first = 4;  /* the number it started at */
+static unsigned gap_reads = 2;  /* port reads before each board access */
+static unsigned gap_first = 2;  /* the number it started at */
 static int gap_fixed;           /* set by PGCWAIT: it stays as it is */
 #define GAP_MAX 64              /* the most it is raised to */
 static u8 last61;               /* the value last read from port 61h */
@@ -97,7 +97,8 @@ static void gap_wait(void)
  * an 8-bit board the PC would split them into two back-to-back cycles. */
 #define PEEKW(o)    (GAP(), *(volatile u16 far *)(win + (o)))
 #define POKEW(o, v) (GAP(), *(volatile u16 far *)(win + (o)) = (u16)(v))
-/* Low byte of the BIOS tick count at 0040:006Ch. */
+/* The BIOS tick count at 0040:006Ch, and its low byte. */
+#define BIOSTICKS() (*(volatile u32 far *)0x0040006CL)
 #define BIOSTICK()  (*(volatile u8 far *)0x0040006CL)
 #endif
 
@@ -188,21 +189,6 @@ static void wait_start(void)
 {
     tick_last = BIOSTICK();
     tick_count = 0;
-}
-
-/* Whether this is faster than an XT-class PC, from how often it can read
- * the BIOS tick within one tick: about 4,000 times on a 4.77 MHz 8088,
- * 15,000 on an 8 MHz 286 and far more on a 386. */
-static int fast_pc(void)
-{
-    unsigned n = 0;
-    u8 t = BIOSTICK();
-    while (BIOSTICK() == t)     /* (from the start of a tick) */
-        ;
-    t = BIOSTICK();
-    while (BIOSTICK() == t && n < 30000U)
-        ++n;
-    return n >= 15000U;
 }
 
 /* Pause, then report whether 'ticks' timer ticks have passed (or, while
@@ -299,8 +285,12 @@ static u8 bad_want[8], bad_got[8];
 
 /* Accesses keep failing: more spacing, by a quarter, up to GAP_MAX port
  * reads (not when PGCWAIT chose it).  Failures now and then are normal
- * on a fast PC and are simply repeated; only one access failing three
- * times in a row raises it. */
+ * on a fast PC, at any spacing (on one 386 with an IBM PGC, about 1
+ * write in 12 even at 64 port reads), and are simply repeated: more
+ * spacing would only slow every access down, and that 386 is fastest at
+ * 2.  So only one access failing twelve times in a row, which shows that
+ * accesses are plainly too close, raises it, and then every four more
+ * failures of the same access. */
 static void slower(unsigned o)
 {
     if (gap_fixed || gap_reads >= GAP_MAX)
@@ -351,7 +341,7 @@ static int pgc_put_byte(unsigned o, unsigned v, int wait_check)
 {
     u8 b;
     int i;
-    for (i = 0; i < 24; ++i) {
+    for (i = 0; i < 64; ++i) {
         POKEB(o, v);
         b = PEEKB(o);
         if (b == (u8)v && PEEKB(o) == (u8)v) {
@@ -370,7 +360,7 @@ static int pgc_put_byte(unsigned o, unsigned v, int wait_check)
             bad_want[bad_n] = (u8)v;
             bad_got[bad_n++] = b;
         }
-        if (i % 3 == 2)
+        if (i >= 11 && (i - 11) % 4 == 0)
             slower(o);
     }
     return 0;
@@ -405,14 +395,14 @@ static unsigned pgc_cmd_r(void)
 {
     unsigned r;
     int i;
-    for (i = 0; i < 12; ++i) {
+    for (i = 0; i < 32; ++i) {
         r = pgc_ptr(P_CMD_R);
         if (((r - pgc_r) & 255) <= ((pgc_sent - pgc_r) & 255)) {
             pgc_r = r;
             return r;
         }
         ++bad_reads;
-        if (i % 3 == 2)
+        if (i >= 11 && (i - 11) % 4 == 0)
             slower(P_CMD_R);
     }
     return pgc_r;
@@ -656,6 +646,7 @@ static int pgc_try(unsigned seg)
 
     SETWIN(seg);
     board_seg = probing = seg;
+    gap = gap_reads = gap_first;    /* (not what an empty segment left) */
     note("PGC at %04X:0000\n", seg);
     /* How much spacing this PC needs is not known yet, so these first
      * reads have the most: the error enable flag read here is put back
@@ -1268,6 +1259,7 @@ static u8 pal[768];             /* the LUT: the picture's palette, */
                                 /* a grey ramp or a colour cube */
 static int opt_crop, opt_gray, opt_nodither, opt_verbose;
 static int shown;               /* the board is showing the picture */
+static u32 t_shown, t_sent;     /* BIOS ticks: picture started, all sent */
 
 static int mode;                /* how rows are mapped (below) */
 #define MAP_INDEX 0             /* copy the palette indices */
@@ -1396,6 +1388,7 @@ static int begin(void)
     if (dead)
         return fail("the board does not answer");
     shown = 1;
+    t_shown = BIOSTICKS();
     return 1;
 }
 
@@ -2561,16 +2554,14 @@ int main(int argc, char **argv)
         return 1;
     }
     setvbuf(fp, NULL, _IOFBF, 4096);
-    /* The spacing (port reads before each board access) starts at 32 on
-     * a fast PC, which needs it, and 4 on an XT-class PC, which does not;
+    /* The spacing (port reads before each board access) starts at 2;
      * PGCWAIT sets it instead, for good. */
     if (getenv("PGCWAIT") != NULL) {
         gap_reads = (unsigned)atoi(getenv("PGCWAIT"));
         gap_fixed = 1;
-    } else if (fast_pc())
-        gap_reads = 32;
+    }
     if (gap_reads < 1 || gap_reads > 1000) {
-        gap_reads = 4;
+        gap_reads = 2;
         gap_fixed = 0;
     }
     gap_first = gap_reads;
@@ -2589,6 +2580,7 @@ int main(int argc, char **argv)
         load_jpeg();
     else
         fail("not a BMP, PNG or JPEG file");
+    t_sent = BIOSTICKS() - t_shown;
 
     if (board != NONE) {
         if (shown && !quit && !dead) {
@@ -2609,9 +2601,13 @@ int main(int argc, char **argv)
         if (board == PGC)
             say("Bus:     %lu bus retries, %lu bad pointer reads, spacing %u port reads\n",
                 bus_retries, bad_reads, gap_reads);
-        if (shown)
+        if (shown) {
             say("Picture: %s %ux%u, shown %ux%u\n",
                 img_type, img_w, img_h, out_w, out_h);
+            t_sent = t_sent * 100 / 182;        /* (tenths of a second) */
+            say("Time:    %lu.%lu s to read and send it\n",
+                t_sent / 10, t_sent % 10);
+        }
     }
     if (err_count)
         say("pgcimg: the board reported %lu error%s: the first %u (%s), the last %u (%s)\n",
