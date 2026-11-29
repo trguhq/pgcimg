@@ -18,6 +18,13 @@ The picture stays on screen until you press a key; then the board's previous
 display and colour table are restored. Esc or Ctrl-C stops loading. Options may
 also be written `/c`, `/g` and so on.
 
+## Download
+
+[downloads/pgcimg-0.1.0.zip](downloads/pgcimg-0.1.0.zip) holds `pgcimg.exe`
+0.1.0, built with OpenWatcom as described under [Building](#building), and
+the license. Unzip it on the DOS machine (PKUNZIP 2.04g or later, or any
+unzip) and run `pgcimg`.
+
 ## Boards
 
 | Board | How PGCIMG drives it | Screen | Colour table |
@@ -132,6 +139,15 @@ PGCIMG has not yet been tried on real hardware. Things to confirm there:
 - Matrox's `LUTX` colours;
 - `LSWRRST` on the PG Series 1;
 - the colour table and display are restored at the end.
+
+## Versions
+
+PGCIMG has a three-part version, *major.minor.patch*, shown by `pgcimg` with
+no arguments and by `-v`. It started at 0.1.0. Every pushed commit that
+changes the code adds one to the patch number; after 0.1.99 comes 0.2.0, then
+0.2.1, and so on. Each new version changes `VERSION` in `pgcimg.c` and
+replaces the zip in `downloads` with `pgcimg-<version>.zip`, built from that
+code.
 
 ## Credits
 

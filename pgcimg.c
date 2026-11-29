@@ -37,6 +37,11 @@ typedef unsigned char u8;
 typedef unsigned short u16;     /* 16 bits with every DOS compiler */
 typedef unsigned long u32;
 
+/* Major.minor.patch: the patch number goes up with every pushed code
+ * change, and after 99 the minor number goes up instead (0.1.99 is
+ * followed by 0.2.0). */
+#define VERSION "0.1.0"
+
 #define MAXSCR 2048             /* the largest screen side handled */
 #define MAXW 16000U             /* widest picture: an RGB row fits 64 KB */
 #define MAXH 65000U
@@ -2036,7 +2041,7 @@ static void on_break(int sig)
 
 static void usage(void)
 {
-    puts("PGCIMG 1.0 - show BMP, PNG and JPEG pictures on an IBM PGC or a Matrox PG board\n"
+    puts("PGCIMG " VERSION " - show BMP, PNG and JPEG pictures on an IBM PGC or a Matrox PG board\n"
          "\n"
          "usage: PGCIMG [-c] [-g] [-n] [-v] picture\n"
          "  -c  crop pictures larger than the screen instead of shrinking them\n"
@@ -2103,6 +2108,7 @@ int main(int argc, char **argv)
     fclose(fp);
 
     if (opt_verbose) {
+        puts("PGCIMG " VERSION);
         if (board != NONE)
             printf("Board:   %s at %04X:0000, %ux%u, %d-bit LUT\n",
                    board_name, board_seg, scr_w, scr_h, dac8 ? 8 : 4);
