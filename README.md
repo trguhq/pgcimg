@@ -63,74 +63,10 @@ reports (640 × 480 to 2048 × 2048).
 - **LIB Shell boards.** The LIB Shell board-side code must already be loaded,
   for example with `c:\pg\ls\pgdown1 c:\pg\ls\ls.out`, as [Matrox's software](https://archive.org/details/matrox-pg-series) describes. If the board is not at C600h, set its segment in the
   environment as for Matrox's own programs, for example `set PG1281=0xCE00`.
-  PGCIMG writes rows with `LSWRRST` and restores the board's colour table and
-  adapter emulation (`LSEMULEN`) at the end.
-
-  `LSWRRST` is the densest way the LIB Shell Command Reference documents:
-  two pixels in each 16-bit word of the command FIFO. The others do not
-  help here. `LSRLWRRST` sends one word per run of one colour, which only
-  pays for long runs, not dithered photos. The bit map storage areas
-  (`lscbm`, `lscpbmms`) copy within the board, so the pixels must cross
-  the bus first anyway. What does matter is how the words are sent.
-  Matrox's own library (`IOPUTBUF.ASM`) writes them to the FIFO back to
-  back, with no spacing, and reads the FIFO count only when it may be full.
-  PGCIMG does the same: it makes room for a whole row, then writes its
-  words in one tight loop.
-
-### What Matrox's Windows driver does on LIB Shell boards
-
-Matrox's PG-Series Windows 3.1 display drivers (No. 1434-100, rev 1.00,
-January 1993: `PGX1_8P.DRV` for 8-bit boards, `PGX1_4P.DRV` for 4-bit ones)
-were examined by disassembly. They are built on Microsoft's Video Seven
-sample driver. PGCIMG does not use what follows yet; it is recorded for
-later work.
-
-- **No hidden commands.** Every LIB Shell opcode the driver sends is in the
-  Command Reference. Bit maps kept on the board use `LSCBM`, `LSSBM`, `LSFBM`
-  (the raw pixels follow the opcode), `LSCPBMMS` and `LSRBM`. Screen copies
-  use `KRHWCPSS`; colours and raster operations use `KRHWSFCOL`,
-  `KRHWSBCOL`, `KRHWSTDEF` and `KRHWSBOP`. The cursor uses `KRGCEN`, `KRGCDI`
-  and `KRGCFR`. `KRIOSSMODE` only sets how raster data is byte- and
-  bit-swapped.
-- **The board's window is 8 KB or more, not 1 KB.** The driver maps 12 KB
-  from the board's segment. It finds the board by trying C600h, then every
-  1 KB up to D000h, checking that the host interface's address register
-  steps after a read. Its README tells users to keep memory managers off
-  everything below C800h.
-- **Colour pictures go straight into the frame buffer**, not through the
-  command FIFO. The Command Reference describes this "4 Kbyte window" under
-  `KRHWSDIRECT`, but leaves its registers to a board manual. The driver
-  shows them (offsets from the board's segment):
-
-  | Offset | What it is |
-  | --- | --- |
-  | 1000h–1FFFh | the 4 KB video memory window |
-  | 3ACh (word) | PAGE: where the window starts in the frame buffer, in 256-byte units |
-  | 3AEh (byte) | MODE: bit 6 clear enables the window |
-
-  To use it, the driver sends `KRHWSDIRECT 10h` (8 bits a pixel, planes 0 to
-  7), then `LSNOOP`, and waits for the command FIFO to empty. It also keeps
-  the cursor disabled or frozen. For each row y it then writes y × 8 to PAGE,
-  because a row is 2048 bytes on these boards, and writes the row's pixels
-  at 1000h + x: single bytes, or words (two pixels each) at even addresses.
-- **The command FIFO** is mapped over 64 words, 320h–39Fh. The driver writes
-  up to 64 words at a time with `REP MOVSW`; Matrox's DOS library uses 56.
-  It keeps its own count of free words. Only when that runs out does it
-  read the FIFO count, through the host interface (GSP address 0018_0000h),
-  until two reads agree.
-- **What it would mean for PGCIMG.** Through the window, two pixels still
-  cost one 16-bit write, the same as `LSWRRST`. The window would only save
-  the LIB Shell's own work on the board, and PGCIMG's room checks. It would
-  only help if the shell cannot keep up with the PC, which has yet to be
-  measured. It also needs care:
-  - The row size and PAGE units come from a driver written for
-    1280 × 1024 boards. Other boards, such as the PG-641, may differ;
-    `LSINQSYS` words 5 and 6 give the frame buffer's size.
-  - 4-bit boards need another access mode.
-  - MODE must be put back as it was found.
 
 ### Hardware notes
 
+#### IBM PGC
 These come from testglobe's PGC driver and from pgc-gremlin's study of the IBM
 PGC (see Credits).
 
@@ -260,7 +196,7 @@ PGC (see Credits).
   the same reason, PGCIMG waits a few frames before returning to DOS, so
   that the switch back to the emulator display is complete.
 
-### If PGCIMG seems to hang
+##### If PGCIMG seems to hang
 
 Looking for a board that does not answer can take from a few seconds to about
 a minute. If it takes more than two seconds, PGCIMG prints "waiting for the
@@ -301,6 +237,72 @@ The byte at 308h (the error enable flag, which the board itself only reads)
 must read back as 01. If it stays 00, the PC is not writing to the board: see
 the shadowing note above.
 
+#### Matrox Lib Shell
+
+PGCIMG writes rows with `LSWRRST` and restores the board's colour table and
+adapter emulation (`LSEMULEN`) at the end.
+
+`LSWRRST` is the densest way the LIB Shell Command Reference documents:
+two pixels in each 16-bit word of the command FIFO. The others do not
+help here. `LSRLWRRST` sends one word per run of one colour, which only
+pays for long runs, not dithered photos. The bit map storage areas
+(`lscbm`, `lscpbmms`) copy within the board, so the pixels must cross
+the bus first anyway. What does matter is how the words are sent.
+Matrox's own library (`IOPUTBUF.ASM`) writes them to the FIFO back to
+back, with no spacing, and reads the FIFO count only when it may be full.
+PGCIMG does the same: it makes room for a whole row, then writes its
+words in one tight loop.
+  
+Matrox's PG-Series Windows 3.1 display drivers (No. 1434-100, rev 1.00,
+January 1993: `PGX1_8P.DRV` for 8-bit boards, `PGX1_4P.DRV` for 4-bit ones)
+were examined by disassembly. They are built on Microsoft's Video Seven
+sample driver. PGCIMG does not use what follows yet; it is recorded for
+later work.
+
+- **No hidden commands.** Every LIB Shell opcode the driver sends is in the
+  Command Reference. Bit maps kept on the board use `LSCBM`, `LSSBM`, `LSFBM`
+  (the raw pixels follow the opcode), `LSCPBMMS` and `LSRBM`. Screen copies
+  use `KRHWCPSS`; colours and raster operations use `KRHWSFCOL`,
+  `KRHWSBCOL`, `KRHWSTDEF` and `KRHWSBOP`. The cursor uses `KRGCEN`, `KRGCDI`
+  and `KRGCFR`. `KRIOSSMODE` only sets how raster data is byte- and
+  bit-swapped.
+- **The board's window is 8 KB or more, not 1 KB.** The driver maps 12 KB
+  from the board's segment. It finds the board by trying C600h, then every
+  1 KB up to D000h, checking that the host interface's address register
+  steps after a read. Its README tells users to keep memory managers off
+  everything below C800h.
+- **Colour pictures go straight into the frame buffer**, not through the
+  command FIFO. The Command Reference describes this "4 Kbyte window" under
+  `KRHWSDIRECT`, but leaves its registers to a board manual. The driver
+  shows them (offsets from the board's segment):
+
+  | Offset | What it is |
+  | --- | --- |
+  | 1000h–1FFFh | the 4 KB video memory window |
+  | 3ACh (word) | PAGE: where the window starts in the frame buffer, in 256-byte units |
+  | 3AEh (byte) | MODE: bit 6 clear enables the window |
+
+  To use it, the driver sends `KRHWSDIRECT 10h` (8 bits a pixel, planes 0 to
+  7), then `LSNOOP`, and waits for the command FIFO to empty. It also keeps
+  the cursor disabled or frozen. For each row y it then writes y × 8 to PAGE,
+  because a row is 2048 bytes on these boards, and writes the row's pixels
+  at 1000h + x: single bytes, or words (two pixels each) at even addresses.
+- **The command FIFO** is mapped over 64 words, 320h–39Fh. The driver writes
+  up to 64 words at a time with `REP MOVSW`; Matrox's DOS library uses 56.
+  It keeps its own count of free words. Only when that runs out does it
+  read the FIFO count, through the host interface (GSP address 0018_0000h),
+  until two reads agree.
+- **What it would mean for PGCIMG.** Through the window, two pixels still
+  cost one 16-bit write, the same as `LSWRRST`. The window would only save
+  the LIB Shell's own work on the board, and PGCIMG's room checks. It would
+  only help if the shell cannot keep up with the PC, which has yet to be
+  measured. It also needs care:
+  - The row size and PAGE units come from a driver written for
+    1280 × 1024 boards. Other boards, such as the PG-641, may differ;
+    `LSINQSYS` words 5 and 6 give the frame buffer's size.
+  - 4-bit boards need another access mode.
+  - MODE must be put back as it was found.
+    
 ## Pictures
 
 | Format | Supported |
