@@ -42,7 +42,7 @@ typedef unsigned long u32;
 /* Major.minor.patch: the patch number goes up with every pushed code
  * change, and after 99 the minor number goes up instead (0.1.99 is
  * followed by 0.2.0). */
-#define VERSION "0.1.14"
+#define VERSION "0.1.15"
 
 #define MAXSCR 2048             /* the largest screen side handled */
 #define MAXW 16000U             /* widest picture: an RGB row fits 64 KB */
@@ -112,10 +112,10 @@ static void gap_wait(void)
 #define GAPS() do { unsigned g_; for (g_ = gap_reads; g_ != 0; --g_) \
                         last61 = (u8)PORT61(); } while (0)
 
-/* Pause for roughly 64 microseconds whatever the CPU speed: each read of
- * port 61h (system control port B; reading it changes nothing) is an ISA
- * bus cycle of about a microsecond.  Every wait below pauses like this
- * between polls.  The IBM PGC's communication area is its own 8088's
+/* Pause for at least 64 microseconds whatever the CPU speed: each read
+ * of port 61h (system control port B; reading it changes nothing) is an
+ * ISA bus cycle of a microsecond or more (3.6 on one 386).  Every wait
+ * below pauses like this between polls.  The IBM PGC's communication area is its own 8088's
  * memory: each host access holds that 8088 off its bus until the access
  * ends, so a fast PC polling back to back would starve the very command
  * it is waiting for.  The LIB Shell's processor is interrupted by host
@@ -1060,7 +1060,7 @@ static u8 rowcmd[7 + MAXSCR + MAXSCR / 128 + 1];        /* one IMAGEW */
  * goes through pgc_put. */
 static void pgc_put_cmd(unsigned n)
 {
-    unsigned k, b, ok, o, quick = 0, quick_light = 0, unread = 0, pix = 0;
+    unsigned k, b, ok, o, m, j, quick = 0, quick_light = 0, unread = 0, pix = 0;
     int is_pix = 0, trust = trusted;    /* (if it starts mid-row: the next) */
     u8 r;
     for (k = 0; k < n; ++k) {
@@ -1074,14 +1074,29 @@ static void pgc_put_cmd(unsigned n)
             else
                 pix = b < 0x80 ? 1 : b - 0x7F;
         }
-        if (is_pix && trusted && pgc_room != 0 && (pgc_w & 63) != 63) {
-            ring[pgc_w] = (u8)b;
-            GAPS();
-            RAW_POKEB(P_CMD + pgc_w, b);
-            pgc_w = (pgc_w + 1) & 255;
-            --pgc_room;
-            ++unread;
-            continue;
+        if (is_pix && trusted) {
+            /* This picture byte and the rest of its packet in one go,
+             * as far as there is room and up to the next byte whose
+             * write hands over the write pointer.  No spacing either:
+             * nothing is read back here, and the next checked access
+             * has its own.  (Nor a copy in ring[]: these bytes are
+             * never checked again.) */
+            m = pix + 1;
+            if (m > pgc_room)
+                m = pgc_room;
+            if (m > 63 - (pgc_w & 63))
+                m = 63 - (pgc_w & 63);
+            if (m != 0) {
+                o = P_CMD + pgc_w;
+                for (j = 0; j < m; ++j)
+                    RAW_POKEB(o + j, rowcmd[k + j]);
+                pgc_w += m;     /* (stays within its 64-byte quarter) */
+                pgc_room -= m;
+                unread += m;
+                pix -= m - 1;
+                k += m - 1;
+                continue;
+            }
         }
         if (pgc_room != 0 && (pgc_w & 63) != 63 && !doubtful(b)) {
             o = P_CMD + pgc_w;

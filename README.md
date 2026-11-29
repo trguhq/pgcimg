@@ -21,8 +21,8 @@ also be written `/c`, `/g` and so on.
 
 ## Download
 
-[downloads/pgcimg-0.1.14.zip](downloads/pgcimg-0.1.14.zip) holds `pgcimg.exe`
-0.1.14, built with OpenWatcom as described under [Building](#building), and
+[downloads/pgcimg-0.1.15.zip](downloads/pgcimg-0.1.15.zip) holds `pgcimg.exe`
+0.1.15, built with OpenWatcom as described under [Building](#building), and
 the license. Unzip it on the DOS machine (PKUNZIP 2.04g or later, or any
 unzip) and run `pgcimg`.
 
@@ -68,8 +68,8 @@ PGC (see Credits).
   can therefore be ended at once without reaching the board's RAM: the write
   is lost, or the read returns rubbish. An XT never makes two accesses that
   close together, but a 386 does. PGCIMG therefore makes ISA I/O cycles (reads
-  of port 61h) before every access to the board: two of them, about 2 µs, the
-  fastest on a 386 with an IBM PGC. The environment variable `PGCWAIT` (1 to
+  of port 61h) before every access to the board: two of them, the fastest on
+  a 386 with an IBM PGC, where a port read takes 3.6 µs. The environment variable `PGCWAIT` (1 to
   1000, for example `set PGCWAIT=16`) sets another number, which then stays as
   it is. Without it, the spacing rises by a quarter, up to 64, if one access
   fails twelve times in a row, and again every four failures after that. That
@@ -92,7 +92,8 @@ PGC (see Credits).
     packets, which the board counts but does not interpret, so a lost one
     could only leave one wrong pixel, or one run of the wrong colour. Every
     other byte is still checked, and the first failure brings back full
-    checking. A PC and board that do lose writes never get this far.
+    checking. A PC and board that do lose writes never get this far. These
+    writes have no spacing before them either, since nothing is read back.
   - A read that fails returns what is left on the PC's data bus: FFh, or the
     value of the port 61h read just before it. A byte with one of those
     values may therefore not have come from the board, so it is checked
@@ -287,12 +288,12 @@ On an 8088, decoding is slow. In the emulator, at roughly an XT's speed, a
 640 × 480 24-bit BMP takes about two and a half minutes; JPEG and PNG take
 longer. At 386 speed it takes about 11 seconds on a board that never fails. On
 the emulated IBM PGC, about 4 of those seconds are the board's own pace: its
-8 MHz 8088 draws every pixel. Real boards and PCs differ: on a real 386 with a
-PG-640A, 0.1.11 took 35 seconds, most of it in bus cycles; `-d` measures how
-long each access takes ("bus timing"). BMP is fastest. A large picture is
-shrunk to the screen, but JPEG and PNG must still decode every row. Only BMP
-skips rows that will not be shown. Pictures near the limits above are practical
-only on much faster machines.
+8 MHz 8088 draws every pixel. Real boards differ: on a 386 with a PG-640A, `-d`
+measured a write to the board at 43 µs and a read at 17 µs, so the writes alone
+take about 12 seconds for a 640 × 480 photo, whatever the program. BMP is
+fastest. A large picture is shrunk to the screen, but JPEG and PNG must still
+decode every row. Only BMP skips rows that will not be shown. Pictures near the
+limits above are practical only on much faster machines.
 
 ### Processors
 
@@ -419,9 +420,11 @@ On real hardware, PGCIMG has so far been tried on a 386:
 - **IBM PGC:** some accesses fail at any spacing, which is why every access
   is checked. With the checks, pictures show correctly, fastest at a
   spacing of 2 port reads.
-- **Matrox PG-640A (PGC):** no failures: 99% of writes are checked lightly,
-  and PGCIMG hardly ever waits for the board. A 640 × 480 photo took 35 s
-  with 0.1.11, nearly all of it in bus cycles.
+- **Matrox PG-640A (PGC):** no failures. 78% of the writes are picture
+  bytes sent without a read-back, and PGCIMG hardly ever waits for the
+  board. Each write to it takes 43 µs, each read 17 µs. A 640 × 480 photo
+  took 31 s with 0.1.14 (35 s with 0.1.11): about 12 s of it is the writes
+  themselves, which no program can avoid.
 - **Matrox PG-641 (LIB Shell):** pictures show correctly, and quickly.
 
 Still to be confirmed:
