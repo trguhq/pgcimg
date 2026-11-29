@@ -63,7 +63,22 @@ reports (640 × 480 to 2048 × 2048).
 - **LIB Shell boards.** The LIB Shell board-side code must already be loaded,
   for example with `c:\pg\ls\pgdown1 c:\pg\ls\ls.out`, as [Matrox's software](https://archive.org/details/matrox-pg-series) describes. If the board is not at C600h, set its segment in the
   environment as for Matrox's own programs, for example `set PG1281=0xCE00`.
+- Turn off BIOS shadowing and caching of C0000h–C7FFFh (often labelled "video
+  BIOS shadow" or "video BIOS cacheable"), and keep memory managers off every
+  address the board decodes:
+  - **IBM PGC and PGC-compatible boards:** C6000h–C67FFh, which covers the
+    communication area at both addresses PGCIMG tries, C6000h and C6400h
+    (for EMM386, `X=C600-C67F`).
+  - **PG Series 1 (LIB Shell) boards:** C6000h–C7FFFh, as Matrox's own
+    drivers require ("not below C800"), since the board decodes more than
+    the 1 KB that PGCIMG uses (for EMM386, `X=C600-C7FF`). For a board moved
+    elsewhere with `PG1281`, exclude 8 KB from its segment.
 
+  `X=C600-C7FF` suits every board at C600h. Without these exclusions, the PC
+  reads a copy of the communication area, or writes miss the board. PGCIMG then says
+  "writes to the PGC's memory do not stick", or the board misreads its
+  commands and stops answering.
+  
 See [Hardware](hardware.md) for more information on board specifics.
    
 ## Pictures
