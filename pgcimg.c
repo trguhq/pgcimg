@@ -40,7 +40,7 @@ typedef unsigned long u32;
 /* Major.minor.patch: the patch number goes up with every pushed code
  * change, and after 99 the minor number goes up instead (0.1.99 is
  * followed by 0.2.0). */
-#define VERSION "0.1.0"
+#define VERSION "0.1.1"
 
 #define MAXSCR 2048             /* the largest screen side handled */
 #define MAXW 16000U             /* widest picture: an RGB row fits 64 KB */
@@ -1729,9 +1729,18 @@ static int jblock(struct comp *c)
     return ac;
 }
 
+/* MUL(v, c) is (v * c) >> 8 for a variable v and a constant c below 768,
+ * done as two 16-bit multiplies: v * c = v * (c / 256) * 256 + v * (c % 256),
+ * and v * (c % 256) is split the same way by v's high and low bytes.
+ * Unsigned arithmetic wraps, so the result is exact whenever it fits an
+ * int.  A long multiply would call the compiler's 32-bit multiply routine
+ * instead: several times slower on any 16-bit processor, 386 included. */
+#define MUL(v, c) ((int)((c) / 256 * (unsigned)(v) + \
+                         (unsigned)((v) >> 8) * ((c) & 255) + \
+                         (((unsigned)(v) & 255) * ((c) & 255) >> 8)))
+
 /* One 8-point IDCT, in place, of p[0], p[s], ... p[7s]: the Arai-Agui-
  * Nakajima flow graph (as in IJG's jidctfst.c), with 8-bit constants. */
-#define MUL(v, c) ((int)(((long)(v) * (c)) >> 8))
 static void idct1(int *p, int s)
 {
     int t0, t1, t2, t3, t4, t5, t6, t7, t10, t11, t12, t13;
@@ -1744,7 +1753,8 @@ static void idct1(int *p, int s)
     t10 = p[0] + p[4 * s];      /* even part */
     t11 = p[0] - p[4 * s];
     t13 = p[2 * s] + p[6 * s];
-    t12 = MUL(p[2 * s] - p[6 * s], 362) - t13;         /* 1.414213562 */
+    t12 = p[2 * s] - p[6 * s];
+    t12 = MUL(t12, 362) - t13;                          /* 1.414213562 */
     t0 = t10 + t13;
     t3 = t10 - t13;
     t1 = t11 + t12;
@@ -1754,8 +1764,10 @@ static void idct1(int *p, int s)
     z11 = p[s] + p[7 * s];
     z12 = p[s] - p[7 * s];
     t7 = z11 + z13;
-    t11 = MUL(z11 - z13, 362);                          /* 1.414213562 */
-    z5 = MUL(z10 + z12, 473);                           /* 1.847759065 */
+    t11 = z11 - z13;
+    t11 = MUL(t11, 362);                                /* 1.414213562 */
+    z5 = z10 + z12;
+    z5 = MUL(z5, 473);                                  /* 1.847759065 */
     t10 = MUL(z12, 277) - z5;                           /* 1.082392200 */
     t12 = z5 - MUL(z10, 669);                           /* 2.613125930 */
     t6 = t12 - t7;

@@ -20,8 +20,8 @@ also be written `/c`, `/g` and so on.
 
 ## Download
 
-[downloads/pgcimg-0.1.0.zip](downloads/pgcimg-0.1.0.zip) holds `pgcimg.exe`
-0.1.0, built with OpenWatcom as described under [Building](#building), and
+[downloads/pgcimg-0.1.1.zip](downloads/pgcimg-0.1.1.zip) holds `pgcimg.exe`
+0.1.1, built with OpenWatcom as described under [Building](#building), and
 the license. Unzip it on the DOS machine (PKUNZIP 2.04g or later, or any
 unzip) and run `pgcimg`.
 
@@ -155,6 +155,22 @@ On an 8088, JPEG and PNG decoding is slow: expect minutes for a 640 × 480
 photo. BMP is fastest. A large picture is shrunk to the screen, but JPEG and
 PNG must still decode every row. Only BMP skips rows that will not be shown.
 Pictures near the limits above are practical only on much faster machines.
+
+### Processors
+
+One executable serves every processor from the 8088 up. It uses only 8086
+instructions, which a 286, 386 or later runs at full speed.
+
+Compiling for 286 or 386 instructions instead was measured with OpenWatcom.
+Most of the busiest routines got 0–8% shorter, and the dithering loop about
+25%. Even 386 code still did the JPEG transform's 32-bit multiplies through the
+compiler's library routine, which is slow on any processor. So the transform
+now does those multiplies with 16-bit operations, exactly, on every processor.
+
+Detecting the processor and carrying separate 286 and 386 code would need
+inline assembly, which each compiler writes differently. Turbo C 2.0 and
+Microsoft C 5.1 and 6.0 cannot produce 386 code at all. For a few percent,
+PGCIMG does without.
 
 ## Building
 
