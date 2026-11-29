@@ -24,6 +24,8 @@
  *                the read returns FFh (an access cut short on a fast PC)
  *   SIMDIE=n     a PGC that stops taking commands after n bytes (stuck in
  *                a command), until a cold restart
+ *   SIMNODISP=1  a PGC that does not go back to its text display (DISPLA 1)
+ *                until a cold restart
  *
  * The boards check what the program sends: command formats, ring and FIFO
  * overflows, values out of range, the board left in hex mode, the display
@@ -48,6 +50,7 @@ static int hexmode, display = 1, drawn, snapped, slow = 1, color = 255;
 static int warm_ok = 1, nowrite;
 static unsigned flaky, accesses;
 static unsigned long die, taken;
+static int nodisp;              /* SIMNODISP=1: DISPLA 1 is ignored */
 static unsigned char cmd[8192];         /* the PGC command being received */
 static unsigned clen;
 static long polls_no_pause, max_polls_no_pause, ticks_calls;
@@ -69,11 +72,12 @@ static void init(void)
     if ((s = getenv("SIMNOWRITE"))) nowrite = atoi(s);
     if ((s = getenv("SIMFLAKY"))) flaky = atoi(s);
     if ((s = getenv("SIMDIE"))) die = atol(s);
+    if ((s = getenv("SIMNODISP"))) nodisp = atoi(s);
     out = getenv("SIMOUT");
     if (kind == PG1280 || kind == LS || kind == LS4) { W = 1280; H = 1024; }
     fb = calloc(W, H);
     memset(mem, 0, sizeof mem);
-    if (kind == IBM) { mem[0x3F8] = 3; mem[0x3F9] = 1; }
+    if (kind == IBM) { mem[0x3F8] = 3; mem[0x3F9] = 1; mem[0x30C] = mem[0x30D] = 1; }
     if (kind == MATROX) mem[0x3F8] = 2;
     if (kind == PG1280) mem[0x3F8] = 0;
     /* ring pointers left by an earlier program */
@@ -177,7 +181,10 @@ static int pgc_exec(void)
         memset(fb, cmd[1], W * H); return 1;
     case 0xD0:                                          /* DISPLA */
         if (clen < 2) return 0;
-        display = cmd[1]; return 1;
+        if (nodisp && cmd[1]) return 1;                 /* (SIMNODISP=1) */
+        display = cmd[1];
+        if (kind == IBM) mem[0x30C] = mem[0x30D] = display;  /* its flags */
+        return 1;
     case 0xD9:                                          /* IMAGEW */
         if (clen < 7) return 0;
         line = i16(1); x1 = i16(3); x2 = i16(5);
@@ -215,7 +222,8 @@ static void pgc_pump(unsigned budget)
         for (i = 0; i < 6; ++i) mem[0x300 + i] = 0;
         mem[0x306] = mem[0x307] = 0;
         clen = 0; hexmode = 0; display = 1; color = 255;
-        die = 0;
+        if (kind == IBM) mem[0x30C] = mem[0x30D] = 1;
+        die = 0; nodisp = 0;
     }
     while (budget-- && mem[0x301] != mem[0x300] && !(die && taken >= die)) {
         ++taken;

@@ -490,7 +490,8 @@ def simulated_boards_rest(base, big, q8, pal3):
                         ({"SIM": "ibm", "SIMSTUCK": "1"}, "IBM PGC at C600"),
                         ({"SIM": "ibm", "SIMSTUCK": "1", "SIMWARM": "0"}, "cold restart done"),
                         ({"SIM": "ibm", "SIMNOWRITE": "1"}, "writes to the PGC's memory do not stick"),
-                        ({"SIM": "ibm", "SIMDIE": "20000"}, "restarted to bring back the text display")):
+                        ({"SIM": "ibm", "SIMDIE": "20000"}, "restarted to bring back the text display"),
+                        ({"SIM": "ibm", "SIMNODISP": "1"}, "did not switch back: asking again")):
         rc, msg = runenv(extra, "-v", "-d", os.path.join(T, "pal8.bmp"))
         ok = want in msg and "problems 0" in msg
         print("%-4s %-40s %s" % ("ok" if ok else "FAIL", "board: " + want, msg.strip().splitlines()[0]))
@@ -542,6 +543,12 @@ def firmware(roms, exe):
              ["checking lightly]", "full checking again]", "exit 0"]),
             ("firmware: PGCWAIT fixes the spacing", ["--emu", "--env", "PGCWAIT=8", "--out", "fw.ppm"],
              ["-d", "small.bmp"], ["spacing 8 port reads (started at 8, from PGCWAIT)", "exit 0"]),
+            ("firmware: Esc while drawing: text display back", ["--emu", "--esc-after", "15000"],
+             ["-v", "-d", "small.bmp"], ["Esc pressed", "display", "PGC showing the emulator", "exit 0"]),
+            ("firmware: Esc while drawing, accesses failing", ["--emu", "--esc-after", "15000", "--fail",
+             "10", "--rubbish", "bus"], ["-v", "small.bmp"], ["Esc pressed", "PGC showing the emulator"]),
+            ("firmware: -r restarts the board", ["--emu"], ["-r"],
+             ["restarting the PGC", "pgcimg: done", "exit 0", "PGC showing the emulator"]),
             ("firmware: -d sent to a file, also on screen", ["--emu", "--log", "fw.log"],
              ["-d", "small.bmp"], ["screen: PGCIMG 0.", "screen: Waiting for a key", "log: PGCIMG 0.",
                                    "log: Waiting for a key", "exit 0"]),

@@ -42,7 +42,7 @@ typedef unsigned long u32;
 /* Major.minor.patch: the patch number goes up with every pushed code
  * change, and after 99 the minor number goes up instead (0.1.99 is
  * followed by 0.2.0). */
-#define VERSION "0.1.16"
+#define VERSION "0.1.17"
 
 #define MAXSCR 2048             /* the largest screen side handled */
 #define MAXW 16000U             /* widest picture: an RGB row fits 64 KB */
@@ -266,6 +266,8 @@ static const char *err;         /* what went wrong, if anything */
 #define P_COLD    0x306         /* cold restart flag */
 #define P_WARM    0x307         /* warm restart flag */
 #define P_ERREN   0x308         /* error reporting enable */
+#define P_DISP    0x30C         /* IBM PGC: the display shown (1: emulator, */
+#define P_DISP_OK 0x30D         /* 0: picture), and the firmware's own note */
 #define P_TYPE    0x3F8         /* board type (below) */
 
 /* The host keeps its own copy of each pointer it owns, and checks each
@@ -279,6 +281,7 @@ static unsigned rep_due;        /* replies asked for and not read yet */
 static unsigned pgc_room;       /* command bytes known to be free */
 static unsigned pgc_limit;      /* ticks to wait for room or a reply */
 static int pgc_matrox;          /* takes Matrox's LUTX */
+static int pgc_ibm;             /* an IBM PGC (see P_DISP) */
 static u8 pgc_erren;            /* error enable flag found at startup */
 static int pgc_showing;         /* DISPLA 0 sent: the board's picture is on */
 static int pgc_reset;           /* restarted after losing contact */
@@ -1013,6 +1016,7 @@ static int pgc_open(void)
         else
             pgc_discard();
     }
+    pgc_ibm = type == 3 && !pgc_matrox;
     board_name = pgc_matrox ? names[type < 5 ? type : 3]
                : type == 3 ? "IBM PGC" : "PGC-compatible";
     dac8 = pgc_matrox;          /* LUTX sets 8-bit LUT entries */
@@ -1210,9 +1214,38 @@ static void pgc_row(unsigned y, unsigned x, const u8 *p, unsigned n)
     pgc_send();
 }
 
+/* Wait up to 'ticks' for an IBM PGC's display flags to read d. */
+static int pgc_shows(unsigned d, unsigned ticks)
+{
+    wait_start();
+    for (;;) {
+        if (pgc_ptr(P_DISP) == d && got && pgc_ptr(P_DISP_OK) == d && got)
+            return 1;
+        if (wait_over(ticks))
+            return 0;
+    }
+}
+
+/* Wait up to 2 seconds for the board to take every command sent. */
+static int pgc_drained(void)
+{
+    wait_start();
+    while (!dead && pgc_cmd_r() != pgc_sent) {
+        pgc_errors();
+        if (wait_over(SECONDS(2)))
+            return 0;
+    }
+    return !dead;
+}
+
+/* Restore the board's LUT and display.  A board that does not take
+ * these commands, or (an IBM PGC, whose display flags tell) does not go
+ * back to the display it showed at the start, is restarted, so that the
+ * PC's text is not left hidden behind the picture. */
 static void pgc_close(void)
 {
     u8 b;
+    int i;
     if (!dead) {
         /* Wait for the picture to be drawn, collecting any errors. */
         note("Waiting for the board to finish drawing\n");
@@ -1222,20 +1255,34 @@ static void pgc_close(void)
                   : "  done; restoring its LUT and display\n");
         pgc_put(0xEC);          /* LUTINT 255: the LUT saved by LUTSAV */
         pgc_put(255);
-        pgc_put(0xD0);          /* DISPLA: the display shown at startup */
-        pgc_put(pgc_display);
-        pgc_put('C');           /* back to ASCII commands */
-        pgc_put('A');
-        pgc_put(' ');
-        pgc_send();
-        wait_start();
-        while (!dead && pgc_cmd_r() != pgc_sent && !wait_over(SECONDS(2)))
-            pgc_errors();
-        /* The firmware finishes a display switch over the next frames
-         * (LUT, then display mode): leave it time to do so. */
-        wait_start();
-        while (!wait_over(3))
-            ;
+        for (i = 0; i < 2 && !dead; ++i) {
+            pgc_put(0xD0);      /* DISPLA: the display shown at startup */
+            pgc_put(pgc_display);
+            pgc_send();
+            if (!pgc_drained()) {
+                note("  the board does not take its last commands\n");
+                dead = 1;
+            } else if (!pgc_ibm || pgc_shows(pgc_display, SECONDS(1)))
+                break;
+            else {
+                note("  the display did not switch back%s\n",
+                     i ? "" : ": asking again");
+                if (i)
+                    dead = 1;
+            }
+        }
+        if (!dead) {
+            pgc_put('C');       /* back to ASCII commands */
+            pgc_put('A');
+            pgc_put(' ');
+            pgc_send();
+            (void)pgc_drained();
+            /* The firmware finishes a display switch over the next
+             * frames (LUT, then display mode): leave it time to do so. */
+            wait_start();
+            while (!wait_over(3))
+                ;
+        }
     }
     if (dead && pgc_showing) {
         /* Contact was lost with the board's picture on show, so the PC's
@@ -2882,16 +2929,48 @@ static void on_break(int sig)
     signal(SIGINT, on_break);
 }
 
+/* -r: restart a PGC whose picture is left on show, as at power-up, back
+ * on its text display: the cold restart flag.  Only a board with a PGC
+ * type byte (0 to 4) whose memory keeps what is written is touched, and
+ * not a LIB Shell board. */
+static int reset_pgc(void)
+{
+    static const unsigned segs[2] = { 0xC600, 0xC640 };
+    unsigned type;
+    int i;
+    for (i = 0; i < 2; ++i) {
+        SETWIN(segs[i]);
+        type = pgc_steady(P_TYPE);
+        if (type > 4 || ls_probe())
+            continue;
+        pgc_set(P_ERREN, 1);
+        if (pgc_get(P_ERREN) != 1)
+            continue;
+        say("pgcimg: restarting the PGC at %04X:0000\n", segs[i]);
+        pgc_set(P_COLD, 1);
+        if (pgc_flag_clears(P_COLD, SECONDS(15))) {
+            say("pgcimg: done\n");
+            return 0;
+        }
+        say("pgcimg: the board did not restart: switch the PC off and on\n");
+        return 1;
+    }
+    say("pgcimg: no PGC found\n");
+    return 1;
+}
+
 static void usage(void)
 {
     puts("PGCIMG " VERSION " - show BMP, PNG and JPEG pictures on an IBM PGC or a Matrox PG board\n"
          "\n"
          "usage: PGCIMG [-c] [-g] [-n] [-v] [-d] picture\n"
+         "       PGCIMG -r\n"
          "  -c  crop pictures larger than the screen instead of shrinking them\n"
          "  -g  grey scale\n"
          "  -n  no dithering\n"
          "  -v  describe the board and the picture afterwards\n"
          "  -d  diagnose: report each step as it happens\n"
+         "  -r  restart a PGC left showing a picture (back to its text)\n"
          "\n"
          "Press a key to return to DOS; Esc stops loading.");
     exit(1);
@@ -2901,7 +2980,7 @@ int main(int argc, char **argv)
 {
     const char *name = NULL;
     unsigned m[4];
-    int i, c;
+    int i, c, opt_reset = 0;
 
     for (i = 1; i < argc; ++i) {
         if ((argv[i][0] == '-' || argv[i][0] == '/') && argv[i][1] &&
@@ -2912,6 +2991,7 @@ int main(int argc, char **argv)
             case 'n': opt_nodither = 1; break;
             case 'v': opt_verbose = 1; break;
             case 'd': opt_debug = 1; break;
+            case 'r': opt_reset = 1; break;
             default: usage();
             }
         } else if (name == NULL)
@@ -2919,9 +2999,11 @@ int main(int argc, char **argv)
         else
             usage();
     }
+    tee = !isatty(fileno(stdout));
+    if (opt_reset)
+        return reset_pgc();
     if (name == NULL)
         usage();
-    tee = !isatty(fileno(stdout));
     fp = fopen(name, "rb");
     if (fp == NULL) {
         say("pgcimg: cannot open %s\n", name);

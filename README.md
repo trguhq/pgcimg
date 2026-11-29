@@ -7,22 +7,29 @@ builds with Borland/Turbo C, Microsoft C and OpenWatcom.
 
 ```text
 PGCIMG [-c] [-g] [-n] [-v] [-d] picture
+PGCIMG -r
 
   -c  crop pictures larger than the screen instead of shrinking them
   -g  grey scale
   -n  no dithering
   -v  describe the board and the picture afterwards
   -d  diagnose: report each step as it happens
+  -r  restart a PGC left showing a picture (back to its text)
 ```
 
 The picture stays on screen until you press a key; then the board's previous
-display and colour table are restored. Esc or Ctrl-C stops loading. Options may
-also be written `/c`, `/g` and so on.
+display and colour table are restored. Esc or Ctrl-C stops loading, and
+restores them the same way. Options may also be written `/c`, `/g` and so on.
+
+If a PGC that is also the PC's only display is ever left showing a picture,
+type `pgcimg -r` and Enter, even though the text cannot be seen. It sets the
+board's cold restart flag, so the board starts afresh on its text display, as
+at power-up, without switching the PC off.
 
 ## Download
 
-[downloads/pgcimg-0.1.16.zip](downloads/pgcimg-0.1.16.zip) holds `pgcimg.exe`
-0.1.16, built with OpenWatcom as described under [Building](#building), and
+[downloads/pgcimg-0.1.17.zip](downloads/pgcimg-0.1.17.zip) holds `pgcimg.exe`
+0.1.17, built with OpenWatcom as described under [Building](#building), and
 the license. Unzip it on the DOS machine (PKUNZIP 2.04g or later, or any
 unzip) and run `pgcimg`.
 
@@ -140,7 +147,11 @@ PGC (see Credits).
 - If the board stops answering while its picture is on show, PGCIMG sets the
   cold restart flag. The board then starts afresh on the emulator display,
   so the PC's text comes back without a reboot, and PGCIMG says so. (A PC
-  reset alone does not reset the PGC; switching off does.)
+  reset alone does not reset the PGC; switching off does.) The same happens
+  if, at the end, the board does not take its last commands, or an IBM PGC
+  does not go back to its text display: its display flags at 30Ch and 30Dh
+  tell, and PGCIMG asks once more before restarting it. (Once, on a 386, an
+  Esc left the picture on show with its colours already restored.)
 - Turn off BIOS shadowing and caching of C0000h–C7FFFh (often labelled "video
   BIOS shadow" or "video BIOS cacheable"), and keep memory managers off
   C6000h–C67FFh (for EMM386, `X=C600-C67F`). Otherwise the PC reads a copy
@@ -375,7 +386,7 @@ The ROMs are IBM copyright and are not included: `6137323.u44` (CRC32
 - **The PGC's 8088** runs the 1984 firmware and shares its 2 KB RAM with the
   PC at C6000h.
 
-The tests run `pgcimg.exe` on it 21 times. Each run must also hand the board
+The tests run `pgcimg.exe` on it 24 times. Each run must also hand the board
 exactly the command bytes PGCIMG meant, without writing over any it has not
 run yet (the tool checks both), and the board must report no errors:
 
@@ -401,6 +412,9 @@ run yet (the tool checks both), and the board must report no errors:
 - **Failures that start later (`--fail-from`):** full checking must come
   back, and the screen must still be exact.
 - **`PGCWAIT=8` (`--env`):** the spacing must stay at 8.
+- **Esc while drawing (`--esc-after`):** the board must end on its text
+  display, also with a tenth of accesses failing.
+- **`-r`:** the board must restart and show its text display.
 - **Output sent to a file (`--log`):** the `-d` messages must reach both the
   file and the screen.
 - **Unreliable accesses (`--flaky 50`):** every 50th access is cut short

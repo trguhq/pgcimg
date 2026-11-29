@@ -33,7 +33,8 @@ instruction time is not counted, so this is the harshest case), --flaky N
 (every Nth access is cut short the same way), --burst K (with --flaky, K
 accesses in a row are cut short each time, as while the board is busy), --fail P
 (each access is cut short with probability P percent; with --fail-from N, only
-from the Nth access on), --rubbish ff|random|bus (what
+from the Nth access on), --esc-after N (Esc is pressed after N board
+accesses), --rubbish ff|random|bus (what
 a read that was cut short returns: FFh, a random byte, or the last value on
 the data bus), --runs N (run the program N
 times in a row; the PGC keeps its state between runs), --desync (the
@@ -79,6 +80,7 @@ ap.add_argument("--flaky", type=int, default=0)
 ap.add_argument("--burst", type=int, default=1)
 ap.add_argument("--fail", type=float, default=0.0)
 ap.add_argument("--fail-from", type=int, default=0)
+ap.add_argument("--esc-after", type=int, default=0)
 ap.add_argument("--runs", type=int, default=1)
 ap.add_argument("--desync", action="store_true")
 ap.add_argument("--shadow", choices=("ro", "rw"))
@@ -233,7 +235,8 @@ shadow = bytearray(pg.mem_read(0x28000, 0x400))  # what a BIOS shadow would hold
 
 # ------------------------------------------------------------------- the PC
 H = {"time": 0.0, "exit": None, "tick": 0, "accesses": 0, "keys": 0, "last": -1.0, "cut": 0,
-     "screen": "", "commits": 0, "bus": 0xFF, "burst": 0, "wrong": 0, "overwrote": 0}
+     "screen": "", "commits": 0, "bus": 0xFF, "burst": 0, "wrong": 0, "overwrote": 0,
+     "esc": 0}
 want = bytearray(256)                   # what the PC meant to write in the command ring
 RNG = random.Random(1)
 
@@ -372,6 +375,11 @@ def keypress():
                 f.write(b"".join(pal[p] for p in fb[y * 1024:y * 1024 + 640]))
 
 
+def esc_due():
+    """--esc-after N: Esc is pressed once N board accesses have been made."""
+    return a.esc_after and not H["esc"] and H["accesses"] >= a.esc_after
+
+
 def dos(ah):
     al = r(UC_X86_REG_AX) & 0xFF
     bx, cx, dx = r(UC_X86_REG_BX), r(UC_X86_REG_CX), r(UC_X86_REG_DX)
@@ -445,9 +453,14 @@ def dos(ah):
         files[bx].seek(off - (1 << 32) if off & 0x80000000 else off, al)
         p = files[bx].tell()
         w(UC_X86_REG_DX, p >> 16); carry(False, p & 0xFFFF)
-    elif ah == 0x0B:                                # key waiting? no
-        w(UC_X86_REG_AX, r(UC_X86_REG_AX) & 0xFF00)
-    elif ah in (0x01, 0x06, 0x07, 0x08):            # read a key: Enter
+    elif ah == 0x0B:                                # key waiting? (--esc-after)
+        w(UC_X86_REG_AX, (r(UC_X86_REG_AX) & 0xFF00) | (0xFF if esc_due() else 0))
+    elif ah in (0x01, 0x06, 0x07, 0x08):            # read a key: Enter, or Esc
+        if esc_due():
+            H["esc"] = 1
+            say("Esc pressed at %.1f s" % (H["time"] / 1e6))
+            w(UC_X86_REG_AX, (r(UC_X86_REG_AX) & 0xFF00) | 27)
+            return
         keypress()
         w(UC_X86_REG_AX, (r(UC_X86_REG_AX) & 0xFF00) | 13)
     elif ah == 0x4C:                                # exit
