@@ -510,6 +510,8 @@ def firmware(roms, exe):
     for name, opts, args, want in (
             ("firmware: picture drawn and display restored", ["--emu", "--out", "fw.ppm"], ["-v", "small.bmp"],
              ["IBM PGC at C600", "showing its picture", "exit 0", "showing the emulator"]),
+            ("firmware: fast PC, accesses race the board", ["--emu", "--race", "400", "--out", "fw.ppm"],
+             ["-v", "small.bmp"], ["IBM PGC at C600", "(0 cut short)", "exit 0"]),
             ("firmware: board left mid-command", ["--emu", "--stuck"], ["-d", "small.bmp"],
              ["warm restart done", "answered in hex mode", "exit 0"]),
             ("firmware: board with its reply ring full", ["--emu", "--wedged"], ["-d", "small.bmp"],

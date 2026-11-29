@@ -41,7 +41,7 @@ typedef unsigned long u32;
 /* Major.minor.patch: the patch number goes up with every pushed code
  * change, and after 99 the minor number goes up instead (0.1.99 is
  * followed by 0.2.0). */
-#define VERSION "0.1.3"
+#define VERSION "0.1.4"
 
 #define MAXSCR 2048             /* the largest screen side handled */
 #define MAXW 16000U             /* widest picture: an RGB row fits 64 KB */
@@ -52,21 +52,36 @@ typedef unsigned long u32;
 /* ------------------------------------------------------------------ */
 /* Hardware access.  Both kinds of board are reached through a 1 KB    */
 /* window of memory at the board's segment.                            */
+/*                                                                     */
+/* Every access is preceded by two reads of port 61h (system control   */
+/* port B; reading it changes nothing), ISA I/O cycles that keep       */
+/* accesses at least about a microsecond apart.  The IBM PGC needs     */
+/* that: each host access holds its 8088 off the bus (HOLD), and after */
+/* one ends the board takes a few hundred nanoseconds to give the bus  */
+/* back to its 8088 before it can be held again.  Its host FPLA judges */
+/* an access by the 8088's HOLDA alone, so an access arriving in that  */
+/* window can be ended at once, without reaching the board's RAM: the  */
+/* write is lost, or the read returns rubbish.  An XT never makes two  */
+/* accesses that close together; a 386 does (pgc-gremlin's            */
+/* transcription of the processor card logic, sections 2.2-2.5).       */
 /* ------------------------------------------------------------------ */
 #ifndef PEEKB                   /* (a host test harness may supply these) */
 static u8 far *win;
-#define SETWIN(seg) (win = (u8 far *)((u32)(seg) << 16))
-#define PEEKB(o)    (((volatile u8 far *)win)[o])
-#define POKEB(o, v) (((volatile u8 far *)win)[o] = (u8)(v))
-#define PEEKW(o)    (*(volatile u16 far *)(win + (o)))
-#define POKEW(o, v) (*(volatile u16 far *)(win + (o)) = (u16)(v))
-/* Low byte of the BIOS tick count at 0040:006Ch. */
-#define BIOSTICK()  (*(volatile u8 far *)0x0040006CL)
 #ifdef __TURBOC__
 #define PORT61()    inportb(0x61)
 #else
 #define PORT61()    inp(0x61)
 #endif
+#define GAP()       ((void)PORT61(), (void)PORT61())
+#define SETWIN(seg) (win = (u8 far *)((u32)(seg) << 16))
+#define PEEKB(o)    (GAP(), ((volatile u8 far *)win)[o])
+#define POKEB(o, v) (GAP(), ((volatile u8 far *)win)[o] = (u8)(v))
+/* Word accesses are only for the LIB Shell's 16-bit host interface: on
+ * an 8-bit board the PC would split them into two back-to-back cycles. */
+#define PEEKW(o)    (GAP(), *(volatile u16 far *)(win + (o)))
+#define POKEW(o, v) (GAP(), *(volatile u16 far *)(win + (o)) = (u16)(v))
+/* Low byte of the BIOS tick count at 0040:006Ch. */
+#define BIOSTICK()  (*(volatile u8 far *)0x0040006CL)
 #endif
 
 /* Pause for roughly 64 microseconds whatever the CPU speed: each read of
@@ -283,8 +298,11 @@ static void note_bytes(const char *what, unsigned o, unsigned n)
  * whose reply ring is full waits, mid-command, for the host to read. */
 static void pgc_discard(void)
 {
-    POKEB(P_REPLY_R, PEEKB(P_REPLY_W));
-    POKEB(P_ERR_R, PEEKB(P_ERR_W));
+    u8 w;                       /* (a read, then a write after its gap) */
+    w = PEEKB(P_REPLY_W);
+    POKEB(P_REPLY_R, w);
+    w = PEEKB(P_ERR_W);
+    POKEB(P_ERR_R, w);
 }
 
 /* "CX " selects hex mode from either mode.  Then COLOR 5Ah and FLAGRD 4
@@ -307,10 +325,20 @@ static int pgc_hello(unsigned ticks)
     for (n = 0; n < 1024; ++n) {
         if (!pgc_read(&b, 1, ticks))
             break;
-        if (b == 0x5A) {
+        if (b != 0x5A)
+            continue;
+        /* Old replies could hold 5Ah by chance: the very next reply
+         * must then be the answer to COLOR A5h. */
+        pgc_put(0x06);
+        pgc_put(0xA5);
+        pgc_put(0x51);
+        pgc_put(4);
+        if (pgc_read(&b, 1, ticks) && b == 0xA5) {
             note("  answered in hex mode after %u ticks\n", tick_count);
             return 1;
         }
+        note("  out of step: read %02X instead of A5\n", b);
+        return 0;
     }
     note("  no answer after %u ticks\n", tick_count);
     return 0;
@@ -426,7 +454,7 @@ static int pgc_open(void)
         if (pgc_flagrd(4, b, 2, SECONDS(2)))
             pgc_matrox = 1;
         else
-            POKEB(P_REPLY_R, PEEKB(P_REPLY_W));
+            pgc_discard();
     }
     board_name = pgc_matrox ? names[type < 5 ? type : 3]
                : type == 3 ? "IBM PGC" : "PGC-compatible";
@@ -453,6 +481,8 @@ static int pgc_open(void)
     y1 = b[4] | (b[5] << 8);
     y2 = b[6] | (b[7] << 8);
     note("  display %u, viewport %u-%u x %u-%u\n", pgc_display, x1, x2, y1, y2);
+    if (pgc_display > 1)        /* (only 0 and 1 exist) */
+        pgc_display = 1;
     if (x1 == 0 && y1 == 0 && x2 >= 639 && x2 < MAXSCR &&
         y2 >= 479 && y2 < MAXSCR) {
         scr_w = x2 + 1;

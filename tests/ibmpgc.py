@@ -25,7 +25,11 @@ MAME's "pgc" ROMs.
 Options: --emu (CGA emulator jumper on: the PGC starts as the PC's display),
 --stuck (leave the board inside an unfinished IMAGEW first), --wedged
 (leave its reply ring full of unread replies, with commands still queued
-behind them, so the firmware waits for the PC to read), --shadow ro|rw
+behind them, so the firmware waits for the PC to read), --nowarm (writes
+to the warm restart flag are lost), --race NS (an access that starts within
+NS nanoseconds of the previous one is cut short: the write is lost, the read
+returns FFh, as when a fast PC catches the PGC still giving its bus back;
+instruction time is not counted, so this is the harshest case), --shadow ro|rw
 (BIOS shadowing of C0000h-C7FFFh: reads from a stale copy, writes lost too
 with rw), --mips (PC speed, default 5: a 386), --seconds (give up after this
 much simulated time).
@@ -51,6 +55,8 @@ ap.add_argument("--roms", required=True)
 ap.add_argument("--emu", action="store_true")
 ap.add_argument("--stuck", action="store_true")
 ap.add_argument("--wedged", action="store_true")
+ap.add_argument("--nowarm", action="store_true")
+ap.add_argument("--race", type=float, default=0.0)
 ap.add_argument("--shadow", choices=("ro", "rw"))
 ap.add_argument("--mips", type=float, default=5.0)
 ap.add_argument("--seconds", type=float, default=120.0)
@@ -196,7 +202,7 @@ if a.wedged:                            # reply ring full, commands still queued
 shadow = bytearray(pg.mem_read(0x28000, 0x400))  # what a BIOS shadow would hold
 
 # ------------------------------------------------------------------- the PC
-H = {"time": 0.0, "exit": None, "tick": 0, "accesses": 0, "keys": 0}
+H = {"time": 0.0, "exit": None, "tick": 0, "accesses": 0, "keys": 0, "last": -1.0, "cut": 0}
 pc = Uc(UC_ARCH_X86, UC_MODE_16)
 pc.mem_map(0x00000, 0xC6000)
 pc.mem_map(0xC7000, 0x100000 - 0xC7000)
@@ -217,15 +223,26 @@ def advance(us, pgc_runs=True):
         pc.mem_write(0x46C, struct.pack("<I", t & 0xFFFFFFFF))
 
 
+def too_soon():
+    """--race: an access that starts within a.race ns of the previous one
+    ending finds the 8088 still answering the last HOLD, and is cut short."""
+    soon = a.race and (H["time"] - H["last"]) * 1000.0 < a.race
+    H["cut"] += bool(soon)
+    return soon
+
+
 def comm_read(u, off, size, data):
     if off >= 0x400:                    # nothing at C6400-C6FFF
         return 0xFF if size == 1 else 0xFFFF
     v = 0
     for i in range(size):               # an 8-bit card: a bus cycle a byte,
         H["accesses"] += 1              # with the PGC's 8088 held
+        cut = too_soon()
         advance(1.0, pgc_runs=False)
         o = (off + i) & 0x3FF
-        v |= (shadow[o] if a.shadow else comm(o)) << (8 * i)
+        b = 0xFF if cut else shadow[o] if a.shadow else comm(o)
+        v |= b << (8 * i)
+        H["last"] = H["time"]
     return v
 
 
@@ -234,8 +251,12 @@ def comm_write(u, off, size, value, data):
         return
     for i in range(size):
         H["accesses"] += 1
+        cut = too_soon()
         advance(1.0, pgc_runs=False)
+        H["last"] = H["time"]
         o, b = (off + i) & 0x3FF, (value >> (8 * i)) & 0xFF
+        if cut or (a.nowarm and o == 0x307):    # lost
+            continue
         if a.shadow == "rw":
             shadow[o] = b
         else:
@@ -427,7 +448,7 @@ pgc_run(int(PGC_MIPS * 100000))        # the board's next few frames
 if H["exit"] is None:
     say("still running after %.0f simulated seconds, at %04x:%04x" %
         (H["time"] / 1e6, r(UC_X86_REG_CS), r(UC_X86_REG_IP)))
-say("exit %s after %.1f simulated seconds; %d board accesses; PGC showing %s; 300-30F %s" % (
-    H["exit"], H["time"] / 1e6, H["accesses"],
+say("exit %s after %.1f simulated seconds; %d board accesses (%d cut short); PGC showing %s; 300-30F %s" % (
+    H["exit"], H["time"] / 1e6, H["accesses"], H["cut"],
     "its picture" if P["func"] & 2 else "the emulator", bytes(pg.mem_read(0x28300, 16)).hex(" ")))
 sys.exit(2 if H["exit"] is None else H["exit"])

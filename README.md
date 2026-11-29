@@ -21,8 +21,8 @@ also be written `/c`, `/g` and so on.
 
 ## Download
 
-[downloads/pgcimg-0.1.3.zip](downloads/pgcimg-0.1.3.zip) holds `pgcimg.exe`
-0.1.3, built with OpenWatcom as described under [Building](#building), and
+[downloads/pgcimg-0.1.4.zip](downloads/pgcimg-0.1.4.zip) holds `pgcimg.exe`
+0.1.4, built with OpenWatcom as described under [Building](#building), and
 the license. Unzip it on the DOS machine (PKUNZIP 2.04g or later, or any
 unzip) and run `pgcimg`.
 
@@ -61,6 +61,15 @@ PGC (see Credits).
   wait in PGCIMG pauses between polls by reading port 61h, and timeouts count
   BIOS timer ticks, not loops. The waits therefore behave the same at
   4.77 MHz as on a fast 486.
+- Host accesses must also not follow each other too closely. After each one,
+  the board takes a few hundred nanoseconds to give the bus back to its 8088
+  before it can hold it again. Its host logic (the U8 FPLA) judges an access
+  only by the 8088's hold acknowledge. An access that arrives within that
+  time can therefore be ended at once without reaching the board's RAM: the
+  write is lost, or the read returns rubbish. An XT never makes two accesses
+  that close together, but a 386 does. PGCIMG therefore makes an ISA I/O
+  cycle (two reads of port 61h) before every access to the board. That costs
+  well under a second for a full screen.
 - Turn off BIOS shadowing and caching of C0000h–C7FFFh (often labelled "video
   BIOS shadow" or "video BIOS cacheable"), and keep memory managers off
   C6000h–C67FFh (for EMM386, `X=C600-C67F`). Otherwise the PC reads a copy
@@ -193,8 +202,9 @@ about 33,500. DOS 3.x partitions (32 MB) are far smaller still.
 
 A 640 × 480 picture needs well under 100 KB of buffers.
 
-On an 8088, JPEG and PNG decoding is slow: expect minutes for a 640 × 480
-photo. BMP is fastest. A large picture is shrunk to the screen, but JPEG and
+On an 8088, decoding is slow. In the emulator, at roughly an XT's speed, a
+640 × 480 24-bit BMP took about four minutes; JPEG and PNG take longer. BMP is
+fastest. A large picture is shrunk to the screen, but JPEG and
 PNG must still decode every row. Only BMP skips rows that will not be shown.
 Pictures near the limits above are practical only on much faster machines.
 
@@ -272,13 +282,19 @@ The ROMs are IBM copyright and are not included: `6137323.u44` (CRC32
 - **The PGC's 8088** runs the 1984 firmware and shares its 2 KB RAM with the
   PC at C6000h.
 
-The tests run `pgcimg.exe` on it three times:
+The tests run `pgcimg.exe` on it six times:
 
 - **A normal run:** it must find the IBM PGC and draw exactly the expected
   screen, then restore the emulator display.
-- **A board left in the middle of a command:** it must recover it.
-- **BIOS shadowing of the communication area:** it must say "waiting for the
-  board" and then "no board found".
+- **A fast PC (`--race 400`):** any access that starts within 400 ns of the
+  previous one is cut short. No access may be cut short, and the screen must
+  still be exact.
+- **A board left in the middle of a command (`--stuck`):** it must recover.
+- **A board with a full reply buffer (`--wedged`):** it must recover.
+- **BIOS shadowing, reads stale (`--shadow ro`):** it must say that writes
+  to the PGC's memory do not stick.
+- **BIOS shadowing, writes lost (`--shadow rw`):** it must say "waiting for
+  the board", then "no board found".
 
 To run one case by hand, use the same tool:
 
