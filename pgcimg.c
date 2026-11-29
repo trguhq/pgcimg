@@ -42,7 +42,7 @@ typedef unsigned long u32;
 /* Major.minor.patch: the patch number goes up with every pushed code
  * change, and after 99 the minor number goes up instead (0.1.99 is
  * followed by 0.2.0). */
-#define VERSION "0.1.12"
+#define VERSION "0.1.13"
 
 #define MAXSCR 2048             /* the largest screen side handled */
 #define MAXW 16000U             /* widest picture: an RGB row fits 64 KB */
@@ -56,7 +56,7 @@ typedef unsigned long u32;
 /*                                                                     */
 /* Every access is preceded by a few reads of port 61h (system control */
 /* port B; reading it changes nothing): ISA I/O cycles that keep       */
-/* accesses microseconds apart: 4 reads to start with, or the number   */
+/* accesses microseconds apart: 12 reads to start with, or the number  */
 /* in the environment variable PGCWAIT (1 to 1000), raised if accesses */
 /* keep failing (see slower).  The IBM PGC needs that: each host       */
 /* access holds its 8088 off the bus (HOLD), and after one ends the    */
@@ -68,8 +68,8 @@ typedef unsigned long u32;
 /* that close together; a 386 does (pgc-gremlin's transcription of the */
 /* processor card logic, sections 2.2-2.5).                            */
 /* ------------------------------------------------------------------ */
-static unsigned gap_reads = 4;  /* port reads before each board access */
-static unsigned gap_first = 4;  /* the number it started at */
+static unsigned gap_reads = 12; /* port reads before each board access */
+static unsigned gap_first = 12; /* the number it started at */
 static int gap_fixed;           /* set by PGCWAIT: it stays as it is */
 #define GAP_MAX 64              /* the most it is raised to */
 static u8 last61;               /* the value last read from port 61h */
@@ -301,7 +301,7 @@ static u8 bad_want[8], bad_got[8];
  * on a fast PC, at any spacing (on one 386 with an IBM PGC, about 1
  * write in 12 even at 64 port reads), and are simply repeated: more
  * spacing would only slow every access down, and that 386 is fastest at
- * about 4 us.  So only one access failing twelve times in a row, which
+ * about 12 us.  So only one access failing twelve times in a row, which
  * shows that accesses are plainly too close, raises it, and then every
  * four more failures of the same access. */
 static void slower(unsigned o)
@@ -2878,16 +2878,17 @@ int main(int argc, char **argv)
         return 1;
     }
     setvbuf(fp, NULL, _IOFBF, 4096);
-    /* The spacing (port reads before each board access) starts at 4,
-     * about 4 us (on one 386 with an IBM PGC, about the fastest: closer
-     * accesses fail more often, and leave the board's 8088 too little
-     * time); PGCWAIT sets it instead, for good. */
+    /* The spacing (port reads before each board access) starts at 12,
+     * about 12 us: on one 386 with an IBM PGC, 8 to 16 were the fastest.
+     * Closer accesses fail more often, and leave the board's 8088 too
+     * little time to run its commands.  PGCWAIT sets it instead, for
+     * good. */
     if (getenv("PGCWAIT") != NULL) {
         gap_reads = (unsigned)atoi(getenv("PGCWAIT"));
         gap_fixed = 1;
     }
     if (gap_reads < 1 || gap_reads > 1000) {
-        gap_reads = 4;
+        gap_reads = 12;
         gap_fixed = 0;
     }
     gap_first = gap_reads;

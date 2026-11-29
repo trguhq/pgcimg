@@ -21,8 +21,8 @@ also be written `/c`, `/g` and so on.
 
 ## Download
 
-[downloads/pgcimg-0.1.12.zip](downloads/pgcimg-0.1.12.zip) holds `pgcimg.exe`
-0.1.12, built with OpenWatcom as described under [Building](#building), and
+[downloads/pgcimg-0.1.13.zip](downloads/pgcimg-0.1.13.zip) holds `pgcimg.exe`
+0.1.13, built with OpenWatcom as described under [Building](#building), and
 the license. Unzip it on the DOS machine (PKUNZIP 2.04g or later, or any
 unzip) and run `pgcimg`.
 
@@ -64,20 +64,21 @@ PGC (see Credits).
 - Host accesses must also not follow each other too closely. After each one,
   the board takes a few hundred nanoseconds to give the bus back to its 8088
   before it can hold it again. Its host logic (the U8 FPLA) judges an access
-  only by the 8088's hold acknowledge. An access that arrives within that
-  time can therefore be ended at once without reaching the board's RAM: the
-  write is lost, or the read returns rubbish. An XT never makes two accesses
-  that close together, but a 386 does. PGCIMG therefore makes ISA I/O cycles
-  (reads of port 61h) before every access to the board: four of them, about
-  4 µs. On a 386 with an IBM PGC that is about the fastest: closer accesses
-  fail more often, and leave the board's 8088 too little time to run its
-  commands. (Up to 0.1.10, each port read was a library call taking about
-  twice as long, so 2 then meant what 4 means now.) The environment
-  variable `PGCWAIT` (1 to 1000, for example `set PGCWAIT=16`) sets another
-  number, which then stays as it is. Without it, the spacing
-  rises by a quarter, up to 64, if one access fails twelve times in a row,
-  and again every four failures after that. That only happens where
-  accesses are plainly too close.
+  only by the 8088's hold acknowledge. An access that arrives within that time
+  can therefore be ended at once without reaching the board's RAM: the write
+  is lost, or the read returns rubbish. An XT never makes two accesses that
+  close together, but a 386 does. PGCIMG therefore makes ISA I/O cycles (reads
+  of port 61h) before every access to the board: twelve of them, about 12 µs.
+  On a 386 with an IBM PGC, 8 to 16 were the fastest: closer accesses fail
+  more often, and leave the board's 8088 too little time to run its commands.
+  (Each port read takes about 1 µs on any ISA bus, so the spacing is the same
+  on a fast PC; only the time between the reads shrinks. Up to 0.1.10, each
+  port read was also a library call, and PGCIMG did more work between bytes,
+  so smaller numbers sufficed.) The environment variable `PGCWAIT` (1 to 1000,
+  for example `set PGCWAIT=16`) sets another number, which then stays as it
+  is. Without it, the spacing rises by a quarter, up to 64, if one access
+  fails twelve times in a row, and again every four failures after that. That
+  only happens where accesses are plainly too close.
 - Some accesses fail on a fast PC at any spacing. On one 386 with an IBM
   PGC, about 1 write in 12 still failed at 64 port reads. Spacing beyond
   the best then only slows every access down. PGCIMG checks every access to
@@ -383,13 +384,13 @@ run yet (the tool checks both), and the board must report no errors:
   still be exact.
 - **Two runs in a row (`--runs 2`):** the second, on the board as the first
   left it, must also succeed.
-- **An XT-class PC (`--mips 0.4`):** the spacing must stay at 4, with no
+- **An XT-class PC (`--mips 0.4`):** the spacing must stay at 12, with no
   retries.
-- **PCs that need more spacing (`--race 6000`, `--race 40000`):** accesses
-  less than 6 or 40 µs apart are cut short. The spacing must rise from 4 to
-  6, or to 47, and the screen must still be exact.
+- **PCs that need more spacing (`--race 14000`, `--race 40000`):** accesses
+  less than 14 or 40 µs apart are cut short. The spacing must rise from 12
+  to 16, or to 43, and the screen must still be exact.
 - **A fifth of all accesses failing at random (`--fail 20`):** the screen
-  must still be exact, the spacing must stay at 4, and no write may be
+  must still be exact, the spacing must stay at 12, and no write may be
   checked lightly.
 - **No failures:** light checking must start; with a longer picture, so
   must leaving picture bytes unread.
@@ -421,9 +422,9 @@ The OpenWatcom build of `pgcimg.c` compiles without warnings.
 On real hardware, PGCIMG has so far been tried on a 386:
 
 - **IBM PGC:** some accesses fail at any spacing, which is why every access
-  is checked. With the checks, pictures show correctly, fastest at about
-  4 µs between accesses. (0.1.11 put accesses much closer together and was
-  slower on it.)
+  is checked. With the checks, pictures show correctly, fastest at a
+  spacing of 8 to 16 port reads. (0.1.11 put accesses much closer together
+  and was slower on it.)
 - **Matrox PG-640A (PGC):** no failures: 99% of writes are checked lightly,
   and PGCIMG hardly ever waits for the board. A 640 × 480 photo took 35 s
   with 0.1.11, nearly all of it in bus cycles.
