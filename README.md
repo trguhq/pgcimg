@@ -44,8 +44,8 @@ reports (640 × 480 to 2048 × 2048).
   at a time with `IMAGEW`, run-length packed. The board type byte at offset 3F8h,
   and whether the firmware answers Matrox's `FLAGRD 30`, tell a Matrox board
   from an IBM PGC; Matrox boards get 8-bit `LUTX` colours.
-- **LIB Shell boards.** The LIB Shell must already be loaded, as Matrox's
-  software describes. If the board is not at C600h, set its segment in the
+- **LIB Shell boards.** The LIB Shell board-side code must already be loaded,
+  for example with `c:\pg\ls\pgdown1 c:\pg\ls\ls.out`, as [Matrox's software](https://archive.org/details/matrox-pg-series) describes. If the board is not at C600h, set its segment in the
   environment as for Matrox's own programs, for example `set PG1281=0xCE00`.
   PGCIMG writes rows with `LSWRRST` and restores the board's colour table and
   adapter emulation (`LSEMULEN`) at the end.
