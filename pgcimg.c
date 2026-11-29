@@ -41,7 +41,7 @@ typedef unsigned long u32;
 /* Major.minor.patch: the patch number goes up with every pushed code
  * change, and after 99 the minor number goes up instead (0.1.99 is
  * followed by 0.2.0). */
-#define VERSION "0.1.2"
+#define VERSION "0.1.3"
 
 #define MAXSCR 2048             /* the largest screen side handled */
 #define MAXW 16000U             /* widest picture: an RGB row fits 64 KB */
@@ -279,13 +279,69 @@ static void note_bytes(const char *what, unsigned o, unsigned n)
     note("\n");
 }
 
-/* Look for a PGC at one segment.  If none answers, the error enable and
- * warm restart flags get their old values back.  The ring pointers are
- * left alone: a board that was merely slow owns some of them, and putting
- * its write pointer back would make it read old bytes as commands. */
+/* Discard read-back and errors left by an earlier program.  A board
+ * whose reply ring is full waits, mid-command, for the host to read. */
+static void pgc_discard(void)
+{
+    POKEB(P_REPLY_R, PEEKB(P_REPLY_W));
+    POKEB(P_ERR_R, PEEKB(P_ERR_W));
+}
+
+/* "CX " selects hex mode from either mode.  Then COLOR 5Ah and FLAGRD 4
+ * must read back 5Ah: only then is the board running these commands, and
+ * not still answering older ones (whose replies are skipped). */
+static int pgc_hello(unsigned ticks)
+{
+    u8 b;
+    unsigned n;
+    dead = 0;
+    pgc_w = PEEKB(P_CMD_W);
+    pgc_room = 0;
+    pgc_put('C');
+    pgc_put('X');
+    pgc_put(' ');
+    pgc_put(0x06);              /* COLOR 5Ah */
+    pgc_put(0x5A);
+    pgc_put(0x51);              /* FLAGRD 4: the colour */
+    pgc_put(4);
+    for (n = 0; n < 1024; ++n) {
+        if (!pgc_read(&b, 1, ticks))
+            break;
+        if (b == 0x5A) {
+            note("  answered in hex mode after %u ticks\n", tick_count);
+            return 1;
+        }
+    }
+    note("  no answer after %u ticks\n", tick_count);
+    return 0;
+}
+
+/* Set a restart flag and wait for the board to clear it; put the old
+ * value back if it does not. */
+static int pgc_restart(unsigned flag, unsigned ticks)
+{
+    u8 old = PEEKB(flag);
+    int done;
+    POKEB(flag, 1);
+    done = pgc_flag_clears(flag, ticks);
+    note(done ? "  %s restart done after %u ticks\n"
+              : "  no %s restart after %u ticks\n",
+         flag == P_COLD ? "cold" : "warm", tick_count);
+    if (!done)
+        POKEB(flag, old);
+    return done;
+}
+
+/* Where writes to the communication area did not stick, if anywhere. */
+static unsigned pgc_nowrite;
+
+/* Look for a PGC at one segment.  If none answers, the error enable flag
+ * gets its old value back.  The ring pointers are left alone: a board
+ * that was merely slow owns some of them, and putting its write pointer
+ * back would make it read old bytes as commands. */
 static int pgc_try(unsigned seg)
 {
-    u8 erren, warm, b;
+    u8 erren, r0, r1;
     int restarted;
 
     SETWIN(seg);
@@ -293,14 +349,21 @@ static int pgc_try(unsigned seg)
     note("PGC at %04X:0000\n", seg);
     note_bytes("300-30F", P_CMD_W, 16);
     note_bytes("3F8-3FF", P_TYPE, 8);
-    /* Shared memory must keep what is written to the error enable flag. */
+    /* Shared memory must keep what is written to the error enable flag,
+     * which the board itself only reads. */
     erren = PEEKB(P_ERREN);
     POKEB(P_ERREN, 0);
-    if (PEEKB(P_ERREN) != 0)
-        goto absent;
+    r0 = PEEKB(P_ERREN);
     POKEB(P_ERREN, 1);
-    if (PEEKB(P_ERREN) != 1)
-        goto absent;
+    r1 = PEEKB(P_ERREN);
+    if (r0 != 0 || r1 != 1) {
+        note("  wrote 00 and 01 at 308h, read back %02X and %02X\n", r0, r1);
+        if (PEEKB(P_TYPE) != 0xFF || erren != 0xFF)
+            pgc_nowrite = seg;  /* something there, but not shared RAM */
+        goto give_up;
+    }
+    pgc_limit = SECONDS(2);
+    pgc_discard();
     /* A cold restart (power-up, or another program) runs the self-tests
      * first; the board clears the flag when it is ready. */
     if (PEEKB(P_COLD) == 1) {
@@ -313,42 +376,31 @@ static int pgc_try(unsigned seg)
     /* A warm restart stops any command list or DMA left running and
      * resets the ring pointers; on a PG-640A it also ends Self-test B,
      * which otherwise keeps exercising the rings and ignores commands.
-     * The board clears the flag (in its vertical interrupt) when done. */
-    warm = PEEKB(P_WARM);
-    POKEB(P_WARM, 1);
-    restarted = pgc_flag_clears(P_WARM, SECONDS(2));
-    note(restarted ? "  warm restart done after %u ticks\n"
-                   : "  no warm restart after %u ticks\n", tick_count);
-    if (!restarted)
-        POKEB(P_WARM, warm);
-    /* Discard read-back and errors left by an earlier program. */
-    POKEB(P_REPLY_R, PEEKB(P_REPLY_W));
-    POKEB(P_ERR_R, PEEKB(P_ERR_W));
-    dead = 0;
-    pgc_w = PEEKB(P_CMD_W);
-    pgc_room = 0;
-    pgc_limit = SECONDS(2);
-    /* "CX " selects hex mode from either mode; then FLAGRD 4 must be
-     * answered.  Give a board that acknowledged the restart longer. */
-    pgc_put('C');
-    pgc_put('X');
-    pgc_put(' ');
-    if (pgc_flagrd(4, &b, 1, restarted ? SECONDS(10) : SECONDS(2))) {
-        note("  answered in hex mode after %u ticks\n", tick_count);
-        pgc_erren = erren;
-        pgc_limit = SECONDS(10);
-        probing = 0;
-        return 1;
+     * The board clears the flag when done.  Give a board that did so
+     * longer to answer. */
+    restarted = pgc_restart(P_WARM, SECONDS(2));
+    pgc_discard();
+    if (pgc_hello(restarted ? SECONDS(10) : SECONDS(2)))
+        goto found;
+    /* Still no answer: a cold restart starts the board afresh, as at
+     * power-up (self-tests, then the emulator display).  The IBM PGC's
+     * vertical interrupt checks this flag, so it works even while the
+     * board is stuck in the middle of a command. */
+    if (pgc_restart(P_COLD, SECONDS(10))) {
+        pgc_discard();
+        if (pgc_hello(SECONDS(10)))
+            goto found;
     }
-    note("  no answer after %u ticks\n", tick_count);
-    goto give_up;
-absent:
-    note("  no shared memory here\n");
 give_up:
     POKEB(P_ERREN, erren);
     dead = 0;
     probing = 0;
     return 0;
+found:
+    pgc_erren = erren;
+    pgc_limit = SECONDS(10);
+    probing = 0;
+    return 1;
 }
 
 static int pgc_open(void)
@@ -674,6 +726,13 @@ static int ls_open(void)
     SETWIN(seg);
     board_seg = seg;
     note("LIB Shell board at %04X:0000: ", seg);
+    /* An IBM PGC leaves its self-test results (5A 55 AA) and its board
+     * type 3 here; then its memory at 318h-31Fh is not touched. */
+    if (PEEKB(0x3F8) == 3 && PEEKB(0x3FC) == 0x5A && PEEKB(0x3FD) == 0x55 &&
+        PEEKB(0x3FE) == 0xAA) {
+        note("no (an IBM PGC is there)\n");
+        return 0;
+    }
     if (!ls_probe()) {
         note("no\n");
         return 0;
@@ -933,7 +992,9 @@ static int begin(void)
     u32 sw, sh;
 
     if (!board_open())
-        return fail(board == NONE ? "no board found" : "the board does not answer");
+        return fail(board != NONE ? "the board does not answer"
+                    : pgc_nowrite ? "writes to the PGC's memory do not stick"
+                    : "no board found");
     if (fmt == FMT_INDEX) {
         mode = MAP_INDEX;
         for (i = 0; i < 256; ++i) {
@@ -2207,7 +2268,12 @@ int main(int argc, char **argv)
         err = "no board found";
     if (err != NULL) {
         printf("pgcimg: %s: %s\n", name, err);
-        if (board == NONE)
+        if (board == NONE && pgc_nowrite)
+            printf("A byte written at %04X:0308 did not read back.  Turn off BIOS shadowing\n"
+                   "and caching of C0000-C7FFF, and keep memory managers off it (for\n"
+                   "EMM386: X=C600-C67F).  A board left stuck by another program\n"
+                   "needs the PC switched off and on.\n", pgc_nowrite);
+        else if (board == NONE)
             puts("Looked for a LIB Shell board at C600h (or $PG1281) and a PGC "
                  "at C6000h and C6400h.");
         return 1;

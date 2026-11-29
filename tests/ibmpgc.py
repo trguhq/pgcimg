@@ -23,7 +23,9 @@ f564f342) and 6137322.u43 (5e6cc82f) in the --roms directory.  They match
 MAME's "pgc" ROMs.
 
 Options: --emu (CGA emulator jumper on: the PGC starts as the PC's display),
---stuck (leave the board inside an unfinished IMAGEW first), --shadow ro|rw
+--stuck (leave the board inside an unfinished IMAGEW first), --wedged
+(leave its reply ring full of unread replies, with commands still queued
+behind them, so the firmware waits for the PC to read), --shadow ro|rw
 (BIOS shadowing of C0000h-C7FFFh: reads from a stale copy, writes lost too
 with rw), --mips (PC speed, default 5: a 386), --seconds (give up after this
 much simulated time).
@@ -48,6 +50,7 @@ ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
 ap.add_argument("--roms", required=True)
 ap.add_argument("--emu", action="store_true")
 ap.add_argument("--stuck", action="store_true")
+ap.add_argument("--wedged", action="store_true")
 ap.add_argument("--shadow", choices=("ro", "rw"))
 ap.add_argument("--mips", type=float, default=5.0)
 ap.add_argument("--seconds", type=float, default=120.0)
@@ -179,6 +182,17 @@ if a.stuck:                             # an earlier program stopped mid-IMAGEW
         wp = (wp + 1) & 255
     pg.mem_write(0x28300, bytes([wp]))
     pgc_run(int(PGC_MIPS * 200000))
+if a.wedged:                            # reply ring full, commands still queued
+    wp = comm(0x300)
+    stream = b"CX " + b"\xD8\x00\x00\x00\x00\x7F\x02" * 40   # IMAGER: read back a line
+    for b in stream:
+        while ((wp + 1) & 255) == comm(0x301):
+            pg.mem_write(0x28300, bytes([wp])); pgc_run(5000)
+        pg.mem_write(0x28000 + wp, bytes([b]))
+        wp = (wp + 1) & 255
+    pg.mem_write(0x28300, bytes([wp]))
+    pgc_run(int(PGC_MIPS * 300000))
+    say("wedged: 300-30F", bytes(pg.mem_read(0x28300, 16)).hex(" "))
 shadow = bytearray(pg.mem_read(0x28000, 0x400))  # what a BIOS shadow would hold
 
 # ------------------------------------------------------------------- the PC

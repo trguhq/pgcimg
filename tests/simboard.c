@@ -16,6 +16,10 @@
  *   SIMSLOW=n    command bytes or words the board takes per port 61h read
  *                (default 1; 0 = a board that never answers)
  *   SIMOUT=f.ppm the screen, written when the program restores the LUT
+ *   SIMWARM=0    a PGC that ignores the warm restart flag
+ *   SIMSTUCK=1   a PGC left inside an unfinished IMAGEW by another program
+ *   SIMNOWRITE=1 a communication area that does not keep what is written
+ *                (as with BIOS shadowing): reads return the start-up copy
  *
  * The boards check what the program sends: command formats, ring and FIFO
  * overflows, values out of range, the board left in hex mode, the display
@@ -36,7 +40,10 @@ static unsigned char mem[0x400];        /* the PGC communication area */
 static unsigned W = 640, H = 480;
 static unsigned char *fb;               /* the screen, one byte a pixel */
 static unsigned char lut[256][3], saved[256][3];
-static int hexmode, display = 1, drawn, snapped, slow = 1;
+static int hexmode, display = 1, drawn, snapped, slow = 1, color = 255;
+static int warm_ok = 1, nowrite;
+static unsigned char cmd[8192];         /* the PGC command being received */
+static unsigned clen;
 static long polls_no_pause, max_polls_no_pause, ticks_calls;
 static const char *out;
 static int problems;
@@ -52,6 +59,8 @@ static void init(void)
            !strcmp(s, "ls") ? LS : !strcmp(s, "ls4") ? LS4 : !strcmp(s, "none") ? NONE : IBM;
     if ((s = getenv("SIMSEG"))) seg_here = strtoul(s, 0, 16);
     if ((s = getenv("SIMSLOW"))) slow = atoi(s);
+    if ((s = getenv("SIMWARM"))) warm_ok = atoi(s);
+    if ((s = getenv("SIMNOWRITE"))) nowrite = atoi(s);
     out = getenv("SIMOUT");
     if (kind == PG1280 || kind == LS || kind == LS4) { W = 1280; H = 1024; }
     fb = calloc(W, H);
@@ -62,6 +71,13 @@ static void init(void)
     /* ring pointers left by an earlier program */
     mem[0x300] = 0x37; mem[0x301] = 0x37; mem[0x302] = 5; mem[0x303] = 2;
     mem[0x304] = 9; mem[0x305] = 7;
+    if ((s = getenv("SIMSTUCK")) && atoi(s)) {
+        /* hex mode, inside IMAGEW line 0 x 0-639, waiting for pixels */
+        static const unsigned char part[] = { 0xD9, 0, 0, 0, 0, 0x7F, 0x02, 0x83, 1, 2 };
+        memcpy(cmd, part, sizeof part);
+        clen = sizeof part;
+        hexmode = 1;
+    }
 }
 
 static void snapshot(void)
@@ -83,8 +99,6 @@ static void put_lut(unsigned i, unsigned r, unsigned g, unsigned b, int four)
 }
 
 /* ---------------- PGC: hex-mode commands from the command ring -------- */
-static unsigned char cmd[8192];
-static unsigned clen;
 
 static void reply(unsigned b)
 {
@@ -122,11 +136,14 @@ static int pgc_exec(void)
         if (cmd[1] == 'X' && cmd[2] == ' ') return 1;
         if (cmd[1] == 'A' && cmd[2] == ' ') { hexmode = 0; return 1; }
         problem("bad C command"); return 1;
-    case 0x04: return 1;                                /* RESETF */
+    case 0x04: color = 255; return 1;                   /* RESETF */
+    case 0x06:                                          /* COLOR */
+        if (clen < 2) return 0;
+        color = cmd[1]; return 1;
     case 0x51:                                          /* FLAGRD */
         if (clen < 2) return 0;
         switch (cmd[1]) {
-        case 4: reply(0); break;
+        case 4: reply(color); break;
         case 5: reply(display); break;
         case 21: reply(0); reply(0); reply((W - 1) & 255); reply((W - 1) >> 8);
                  reply(0); reply(0); reply((H - 1) & 255); reply((H - 1) >> 8); break;
@@ -181,11 +198,16 @@ static int pgc_exec(void)
 
 static void pgc_pump(unsigned budget)
 {
-    if (mem[0x307]) {           /* warm restart: reset the rings */
-        int i; for (i = 0; i < 6; ++i) mem[0x300 + i] = 0;
+    int i;
+    if (mem[0x307] && warm_ok) {    /* warm restart: reset the rings */
+        for (i = 0; i < 6; ++i) mem[0x300 + i] = 0;
         mem[0x307] = 0; clen = 0;
     }
-    if (mem[0x306]) mem[0x306] = 0;
+    if (mem[0x306]) {               /* cold restart: start afresh */
+        for (i = 0; i < 6; ++i) mem[0x300 + i] = 0;
+        mem[0x306] = mem[0x307] = 0;
+        clen = 0; hexmode = 0; display = 1; color = 255;
+    }
     while (budget-- && mem[0x301] != mem[0x300]) {
         if (clen >= sizeof cmd) { problem("command too long"); clen = 0; }
         cmd[clen++] = mem[mem[0x301]];
@@ -297,7 +319,7 @@ void sim_wr8(unsigned o, unsigned v)
 {
     if (!here()) return;
     if (v > 255) problem("byte write > 255");
-    mem[o] = v;
+    if (!nowrite) mem[o] = v;
 }
 
 unsigned sim_rd16(unsigned o)

@@ -21,8 +21,8 @@ also be written `/c`, `/g` and so on.
 
 ## Download
 
-[downloads/pgcimg-0.1.2.zip](downloads/pgcimg-0.1.2.zip) holds `pgcimg.exe`
-0.1.2, built with OpenWatcom as described under [Building](#building), and
+[downloads/pgcimg-0.1.3.zip](downloads/pgcimg-0.1.3.zip) holds `pgcimg.exe`
+0.1.3, built with OpenWatcom as described under [Building](#building), and
 the license. Unzip it on the DOS machine (PKUNZIP 2.04g or later, or any
 unzip) and run `pgcimg`.
 
@@ -62,14 +62,23 @@ PGC (see Credits).
   BIOS timer ticks, not loops. The waits therefore behave the same at
   4.77 MHz as on a fast 486.
 - Turn off BIOS shadowing and caching of C0000h–C7FFFh (often labelled "video
-  BIOS shadow"). They cover the communication area: the board is then not
-  found, or it stops answering.
+  BIOS shadow" or "video BIOS cacheable"), and keep memory managers off
+  C6000h–C67FFh (for EMM386, `X=C600-C67F`). Otherwise the PC reads a copy
+  of the communication area, or writes miss the board. PGCIMG then says
+  "writes to the PGC's memory do not stick", or the board misreads its
+  commands and stops answering.
 - The board stretches every host bus cycle. If it is unreliable in a fast
   machine, try an 8 MHz ISA bus clock.
 - A board that was just switched on, or reset by another program, is given
-  time to finish its self-tests. A warm restart then clears anything a
-  previous program left running. On a PG-640A this also ends Self-test B, which
-  otherwise keeps the board busy.
+  time to finish its self-tests. PGCIMG then discards replies left unread by
+  an earlier program, since a board whose reply buffer is full stops working.
+  Then it sets the warm restart flag, which clears anything a previous program
+  left running. On a PG-640A this also ends Self-test B, which otherwise keeps
+  the board busy.
+- To count as found, the board must answer `COLOR 5Ah` and `FLAGRD 4` with
+  5Ah, so a stale reply cannot be mistaken for an answer. If it does not
+  answer, PGCIMG sets the cold restart flag once. The board then starts afresh
+  as at power-up, which also frees one stuck in the middle of a command.
 
 ### If PGCIMG seems to hang
 
@@ -87,6 +96,21 @@ It reports each step as it happens:
 
 On a PGC that is also the PC's only display, the text disappears when PGCIMG
 switches to the picture. The last line before that still shows how far it got.
+
+To check, without PGCIMG, that the PC really reaches the board, use DEBUG:
+
+```text
+debug
+-d c600:300 l10
+-e c600:308 1
+-d c600:308 l1
+-e c600:308 0
+-q
+```
+
+The byte at 308h (the error enable flag, which the board itself only reads)
+must read back as 01. If it stays 00, the PC is not writing to the board: see
+the shadowing note above.
 
 ## Pictures
 

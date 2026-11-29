@@ -482,8 +482,11 @@ def simulated_boards_rest(base, big, q8, pal3):
                         ({"SIM": "ls", "SIMSEG": "CE00", "PG1281": "0xCE00"}, "LIB Shell) at CE00"),
                         ({"SIM": "ls4"}, "1280x1024, 4-bit LUT"),
                         ({"SIM": "ibm", "SIMSLOW": "0"}, "no board found"),
-                        ({"SIM": "ibm", "SIMSLOW": "200"}, "IBM PGC at C600")):
-        rc, msg = runenv(extra, "-v", os.path.join(T, "pal8.bmp"))
+                        ({"SIM": "ibm", "SIMSLOW": "200"}, "IBM PGC at C600"),
+                        ({"SIM": "ibm", "SIMSTUCK": "1"}, "IBM PGC at C600"),
+                        ({"SIM": "ibm", "SIMSTUCK": "1", "SIMWARM": "0"}, "cold restart done"),
+                        ({"SIM": "ibm", "SIMNOWRITE": "1"}, "writes to the PGC's memory do not stick")):
+        rc, msg = runenv(extra, "-v", "-d", os.path.join(T, "pal8.bmp"))
         ok = want in msg and "problems 0" in msg
         print("%-4s %-40s %s" % ("ok" if ok else "FAIL", "board: " + want, msg.strip().splitlines()[0]))
         if not ok:
@@ -509,7 +512,11 @@ def firmware(roms, exe):
              ["IBM PGC at C600", "showing its picture", "exit 0", "showing the emulator"]),
             ("firmware: board left mid-command", ["--emu", "--stuck"], ["-d", "small.bmp"],
              ["warm restart done", "answered in hex mode", "exit 0"]),
-            ("firmware: BIOS shadow", ["--shadow", "rw"], ["small.bmp"],
+            ("firmware: board with its reply ring full", ["--emu", "--wedged"], ["-d", "small.bmp"],
+             ["answered in hex mode", "exit 0"]),
+            ("firmware: BIOS shadow (reads stale)", ["--shadow", "ro"], ["small.bmp"],
+             ["do not stick", "exit 1"]),
+            ("firmware: BIOS shadow (writes lost)", ["--shadow", "rw"], ["small.bmp"],
              ["waiting for the board", "no board found", "exit 1"])):
         p = subprocess.run([sys.executable, "-I", tool, "--roms", roms] + opts + [os.path.abspath(exe)] + args,
                            cwd=T, capture_output=True, text=True)
