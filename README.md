@@ -6,12 +6,13 @@ from an IBM XT (8088, no FPU, 640 KB) upwards. It is one C source file that
 builds with Borland/Turbo C, Microsoft C and OpenWatcom.
 
 ```text
-PGCIMG [-c] [-g] [-n] [-v] picture
+PGCIMG [-c] [-g] [-n] [-v] [-d] picture
 
   -c  crop pictures larger than the screen instead of shrinking them
   -g  grey scale
   -n  no dithering
   -v  describe the board and the picture afterwards
+  -d  diagnose: report each step as it happens
 ```
 
 The picture stays on screen until you press a key; then the board's previous
@@ -20,8 +21,8 @@ also be written `/c`, `/g` and so on.
 
 ## Download
 
-[downloads/pgcimg-0.1.1.zip](downloads/pgcimg-0.1.1.zip) holds `pgcimg.exe`
-0.1.1, built with OpenWatcom as described under [Building](#building), and
+[downloads/pgcimg-0.1.2.zip](downloads/pgcimg-0.1.2.zip) holds `pgcimg.exe`
+0.1.2, built with OpenWatcom as described under [Building](#building), and
 the license. Unzip it on the DOS machine (PKUNZIP 2.04g or later, or any
 unzip) and run `pgcimg`.
 
@@ -69,6 +70,23 @@ PGC (see Credits).
   time to finish its self-tests. A warm restart then clears anything a
   previous program left running. On a PG-640A this also ends Self-test B, which
   otherwise keeps the board busy.
+
+### If PGCIMG seems to hang
+
+Looking for a board that does not answer can take from a few seconds to about
+half a minute. If it takes more than two seconds, PGCIMG prints "waiting for the board
+at C600:0000...". It then says "no board found" or shows the picture.
+
+To see where it stops, run it with `-d`, for example `pgcimg -d picture.bmp`.
+It reports each step as it happens:
+
+- the communication area's flags and the ROM signature;
+- the warm restart, and whether the board answers in hex mode;
+- the board type, display and screen size;
+- the rows sent, and the final wait for the board.
+
+On a PGC that is also the PC's only display, the text disappears when PGCIMG
+switches to the picture. The last line before that still shows how far it got.
 
 ## Pictures
 
@@ -197,6 +215,15 @@ and 4-bit tables. The tests covered every BMP and PNG variant above (output
 exact), JPEG (within the usual ±1 of IDCT rounding), shrinking, cropping, the
 alternate addresses, and boards that do not answer. Every wait loop was checked
 to pause between polls.
+
+The IBM PGC path was also run against IBM's own firmware: the 1984 PGC ROMs
+(not included) on the unicorn CPU emulator, with pgc-gremlin's model of the
+board's hardware. In those runs `pgcimg.exe` itself ran on an emulated DOS PC,
+on the same model of the board's memory, at 386 speed. It found the board,
+switched its display, drew 64 × 48 and 640 × 480 pictures and restored the
+emulator display, including from a board left in the middle of a command. With
+BIOS shadowing of the communication area it reported "no board found" within
+4 seconds.
 
 PGCIMG has not yet been tried on real hardware. Things to confirm there:
 

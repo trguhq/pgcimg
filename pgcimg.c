@@ -28,6 +28,7 @@
  */
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdarg.h>
 #include <string.h>
 #include <signal.h>
 #include <conio.h>
@@ -40,7 +41,7 @@ typedef unsigned long u32;
 /* Major.minor.patch: the patch number goes up with every pushed code
  * change, and after 99 the minor number goes up instead (0.1.99 is
  * followed by 0.2.0). */
-#define VERSION "0.1.1"
+#define VERSION "0.1.2"
 
 #define MAXSCR 2048             /* the largest screen side handled */
 #define MAXW 16000U             /* widest picture: an RGB row fits 64 KB */
@@ -83,10 +84,27 @@ static void io_pause(void)
         (void)PORT61();
 }
 
+/* -d: report each step as it happens, so a problem with real hardware
+ * can be traced.  Messages appear before the board's picture replaces
+ * the text screen. */
+static int opt_debug;
+
+static void note(const char *fmt, ...)
+{
+    va_list ap;
+    if (!opt_debug)
+        return;
+    va_start(ap, fmt);
+    vprintf(fmt, ap);
+    va_end(ap);
+    fflush(stdout);
+}
+
 /* Timeouts count changes of the BIOS tick, so they work at any CPU speed
  * and a midnight wrap is just one more tick. */
 static u8 tick_last;
 static unsigned tick_count;
+static unsigned probing;        /* segment being probed, for the notice */
 
 static void wait_start(void)
 {
@@ -102,7 +120,13 @@ static int wait_over(unsigned ticks)
     t = BIOSTICK();
     if (t != tick_last) {
         tick_last = t;
-        ++tick_count;
+        /* Say so when looking for the board takes a while, so that a
+         * slow or absent board does not look like a hang. */
+        if (++tick_count == SECONDS(2) && probing) {
+            printf("pgcimg: waiting for the board at %04X:0000...\n", probing);
+            fflush(stdout);
+            probing = 0;
+        }
     }
     return tick_count >= ticks;
 }
@@ -244,19 +268,33 @@ static int pgc_flag_clears(unsigned offset, unsigned ticks)
     return 1;
 }
 
-/* Look for a PGC at one segment.  On failure, the bytes changed are put
- * back, in case the memory there is something else. */
+/* -d: show n bytes of the window from offset o. */
+static void note_bytes(const char *what, unsigned o, unsigned n)
+{
+    if (!opt_debug)
+        return;
+    note("  %s:", what);
+    while (n--)
+        note(" %02X", PEEKB(o++));
+    note("\n");
+}
+
+/* Look for a PGC at one segment.  If none answers, the error enable and
+ * warm restart flags get their old values back.  The ring pointers are
+ * left alone: a board that was merely slow owns some of them, and putting
+ * its write pointer back would make it read old bytes as commands. */
 static int pgc_try(unsigned seg)
 {
-    u8 save[9], cmds[5], b;
-    unsigned at = 0;
-    int i, restarted, sent = 0;
+    u8 erren, warm, b;
+    int restarted;
 
     SETWIN(seg);
-    board_seg = seg;
-    for (i = 0; i < 9; ++i)
-        save[i] = PEEKB(P_CMD_W + i);
+    board_seg = probing = seg;
+    note("PGC at %04X:0000\n", seg);
+    note_bytes("300-30F", P_CMD_W, 16);
+    note_bytes("3F8-3FF", P_TYPE, 8);
     /* Shared memory must keep what is written to the error enable flag. */
+    erren = PEEKB(P_ERREN);
     POKEB(P_ERREN, 0);
     if (PEEKB(P_ERREN) != 0)
         goto absent;
@@ -265,16 +303,24 @@ static int pgc_try(unsigned seg)
         goto absent;
     /* A cold restart (power-up, or another program) runs the self-tests
      * first; the board clears the flag when it is ready. */
-    if (PEEKB(P_COLD) == 1 && !pgc_flag_clears(P_COLD, SECONDS(15)))
-        goto absent;
+    if (PEEKB(P_COLD) == 1) {
+        note("  cold restart flag set: waiting for the board\n");
+        if (!pgc_flag_clears(P_COLD, SECONDS(15))) {
+            note("  the flag stayed set\n");
+            goto give_up;
+        }
+    }
     /* A warm restart stops any command list or DMA left running and
      * resets the ring pointers; on a PG-640A it also ends Self-test B,
      * which otherwise keeps exercising the rings and ignores commands.
      * The board clears the flag (in its vertical interrupt) when done. */
+    warm = PEEKB(P_WARM);
     POKEB(P_WARM, 1);
     restarted = pgc_flag_clears(P_WARM, SECONDS(2));
+    note(restarted ? "  warm restart done after %u ticks\n"
+                   : "  no warm restart after %u ticks\n", tick_count);
     if (!restarted)
-        POKEB(P_WARM, save[P_WARM - P_CMD_W]);
+        POKEB(P_WARM, warm);
     /* Discard read-back and errors left by an earlier program. */
     POKEB(P_REPLY_R, PEEKB(P_REPLY_W));
     POKEB(P_ERR_R, PEEKB(P_ERR_W));
@@ -282,27 +328,26 @@ static int pgc_try(unsigned seg)
     pgc_w = PEEKB(P_CMD_W);
     pgc_room = 0;
     pgc_limit = SECONDS(2);
-    at = pgc_w;                 /* the five bytes about to be sent */
-    for (i = 0; i < 5; ++i)
-        cmds[i] = PEEKB(P_CMD + ((at + i) & 255));
-    sent = 1;
     /* "CX " selects hex mode from either mode; then FLAGRD 4 must be
      * answered.  Give a board that acknowledged the restart longer. */
     pgc_put('C');
     pgc_put('X');
     pgc_put(' ');
     if (pgc_flagrd(4, &b, 1, restarted ? SECONDS(10) : SECONDS(2))) {
-        pgc_erren = save[P_ERREN - P_CMD_W];
+        note("  answered in hex mode after %u ticks\n", tick_count);
+        pgc_erren = erren;
         pgc_limit = SECONDS(10);
+        probing = 0;
         return 1;
     }
+    note("  no answer after %u ticks\n", tick_count);
+    goto give_up;
 absent:
-    if (sent)
-        for (i = 0; i < 5; ++i)
-            POKEB(P_CMD + ((at + i) & 255), cmds[i]);
-    for (i = 0; i < 9; ++i)
-        POKEB(P_CMD_W + i, save[i]);
+    note("  no shared memory here\n");
+give_up:
+    POKEB(P_ERREN, erren);
     dead = 0;
+    probing = 0;
     return 0;
 }
 
@@ -335,16 +380,19 @@ static int pgc_open(void)
                : type == 3 ? "IBM PGC" : "PGC-compatible";
     dac8 = pgc_matrox;          /* LUTX sets 8-bit LUT entries */
     board_err = 0;
+    note("  board type %u: %s\n", type, board_name);
 
     /* FLAGRD 5: the display shown now, to restore it at the end.  Then
      * RESETF sets the viewport to the whole screen, and FLAGRD 21 reads
      * it as x1 x2 y1 y2.  Anything odd keeps 640 x 480. */
     if (!pgc_flagrd(5, &pgc_display, 1, pgc_limit)) {
+        note("  no answer to FLAGRD 5\n");
         dead = 1;
         return 0;
     }
     pgc_put(0x04);
     if (!pgc_flagrd(21, b, 8, pgc_limit)) {
+        note("  no answer to FLAGRD 21\n");
         dead = 1;
         return 0;
     }
@@ -352,6 +400,7 @@ static int pgc_open(void)
     x2 = b[2] | (b[3] << 8);
     y1 = b[4] | (b[5] << 8);
     y2 = b[6] | (b[7] << 8);
+    note("  display %u, viewport %u-%u x %u-%u\n", pgc_display, x1, x2, y1, y2);
     if (x1 == 0 && y1 == 0 && x2 >= 639 && x2 < MAXSCR &&
         y2 >= 479 && y2 < MAXSCR) {
         scr_w = x2 + 1;
@@ -422,8 +471,11 @@ static void pgc_close(void)
     u8 b;
     if (!dead) {
         /* Wait for the picture to be drawn, collecting any errors. */
+        note("Waiting for the board to finish drawing\n");
         if (!pgc_flagrd(4, &b, 1, pgc_limit))
             dead = 1;
+        note(dead ? "  no answer: nothing more is sent\n"
+                  : "  done; restoring its LUT and display\n");
         pgc_put(0xEC);          /* LUTINT 255: the LUT saved by LUTSAV */
         pgc_put(255);
         pgc_put(0xD0);          /* DISPLA: the display shown at startup */
@@ -615,12 +667,18 @@ static int ls_open(void)
     u16 sys[10];
     unsigned seg = ls_segment(), n;
 
-    if (seg == 0)
+    if (seg == 0) {
+        note("PG1281 does not name a board segment\n");
         return 0;
+    }
     SETWIN(seg);
     board_seg = seg;
-    if (!ls_probe())
+    note("LIB Shell board at %04X:0000: ", seg);
+    if (!ls_probe()) {
+        note("no\n");
         return 0;
+    }
+    note("yes\n");
     board = LIBSHELL;
     board_name = "Matrox PG Series 1 (LIB Shell)";
     dead = 0;
@@ -649,6 +707,7 @@ static int ls_open(void)
     scr_w = sys[0];
     scr_h = sys[1];
     dac8 = (sys[3] & 0xFF) >= 8;
+    note("  %ux%u, %u colours, %u-bit DAC\n", sys[0], sys[1], sys[2], sys[3] & 0xFF);
     /* Keep the LUT label (78), plane mask (88) and the LUT itself. */
     ls_have_lut = ls_inq(78, &ls_old_lut);
     ls_have_mask = ls_inq(88, &ls_old_mask) && ls_old_mask < 256;
@@ -813,6 +872,7 @@ static int mode;                /* how rows are mapped (below) */
 static u32 s_num = 1, s_den = 1;
 static unsigned out_x, out_y, out_w, out_h, skip_x, skip_y;
 static u16 xmap[MAXSCR];        /* source byte offset of each column */
+static unsigned rows_sent;      /* screen rows sent so far (for -d) */
 static u8 line[MAXSCR];         /* the screen row being built */
 
 /* Ordered dithering: quantize each 0-255 value to a level, plus one
@@ -930,6 +990,11 @@ static int begin(void)
     for (i = 0; i < out_w; ++i)
         xmap[i] = (u16)((u32)(i + skip_x) * s_den / s_num * bytes);
 
+    note("Picture %ux%u shown %ux%u at %u,%u; loading the LUT and clearing\n",
+         img_w, img_h, out_w, out_h, out_x, out_y);
+    if (board == PGC)
+        note("Switching the PGC to its picture (DISPLA 0): this text is no\n"
+             "longer visible on a PGC that is also the PC's display\n");
     board_start(pal, bg);
     if (dead)
         return fail("the board does not answer");
@@ -992,6 +1057,8 @@ static void put_row(unsigned y, const u8 *src)
         unsigned sy = out_y + (unsigned)(d - skip_y);
         map_row(src, sy);
         board_row(sy, out_x, line, out_w);
+        if (++rows_sent % 32 == 0 || rows_sent == out_h)
+            note("\r  %u of %u rows sent", rows_sent, out_h);
     }
     if (dead)
         fail("the board stopped answering");
@@ -2055,11 +2122,12 @@ static void usage(void)
 {
     puts("PGCIMG " VERSION " - show BMP, PNG and JPEG pictures on an IBM PGC or a Matrox PG board\n"
          "\n"
-         "usage: PGCIMG [-c] [-g] [-n] [-v] picture\n"
+         "usage: PGCIMG [-c] [-g] [-n] [-v] [-d] picture\n"
          "  -c  crop pictures larger than the screen instead of shrinking them\n"
          "  -g  grey scale\n"
          "  -n  no dithering\n"
          "  -v  describe the board and the picture afterwards\n"
+         "  -d  diagnose: report each step as it happens\n"
          "\n"
          "Press a key to return to DOS; Esc stops loading.");
     exit(1);
@@ -2079,6 +2147,7 @@ int main(int argc, char **argv)
             case 'g': opt_gray = 1; break;
             case 'n': opt_nodither = 1; break;
             case 'v': opt_verbose = 1; break;
+            case 'd': opt_debug = 1; break;
             default: usage();
             }
         } else if (name == NULL)
@@ -2094,6 +2163,7 @@ int main(int argc, char **argv)
         return 1;
     }
     setvbuf(fp, NULL, _IOFBF, 4096);
+    note("PGCIMG " VERSION ": diagnosing %s\n", name);
     for (i = 0; i < 4; ++i)
         m[i] = get8();
     rewind(fp);
@@ -2111,6 +2181,7 @@ int main(int argc, char **argv)
 
     if (board != NONE) {
         if (shown && !quit && !dead) {
+            note("\nWaiting for a key\n");
             c = getch();        /* the picture stays until a key */
             if (c == 0 || c == 0xE0)
                 (void)getch();
