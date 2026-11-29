@@ -129,7 +129,7 @@ limited to 65,000 rows for BMP and PNG, and 65,535 for JPEG (the format's own
 maximum).
 
 The largest pictures accepted, and the picture buffers they need, as measured
-with the simulated boards described under [Testing](#testing). One pixel wider
+with the simulated boards described under [Testing](testing.md). One pixel wider
 is refused as "unsupported picture size".
 
 | Picture | Largest | Buffers | Limited by |
