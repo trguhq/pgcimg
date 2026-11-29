@@ -512,6 +512,9 @@ def firmware(roms, exe):
     tool = os.path.join(HERE, "ibmpgc.py")
     pic = testimage(96, 72)
     pic.save(os.path.join(T, "SMALL.BMP"))
+    big = testimage(200, 150)
+    big.save(os.path.join(T, "MID.BMP"))
+    pics = {"small.bmp": (pic, 96, 72), "mid.bmp": (big, 200, 150)}
     for name, opts, args, want in (
             ("firmware: picture drawn and display restored", ["--emu", "--out", "fw.ppm"], ["-v", "small.bmp"],
              ["IBM PGC at C600", "showing its picture", "exit 0", "showing the emulator"]),
@@ -520,17 +523,19 @@ def firmware(roms, exe):
             ("firmware: two runs in a row on a fast PC", ["--emu", "--race", "400", "--runs", "2"],
              ["-v", "small.bmp"], ["run 1: exit 0", "run 2: exit 0 at"]),
             ("firmware: XT-class PC", ["--emu", "--mips", "0.4", "--out", "fw.ppm"],
-             ["-d", "small.bmp"], ["spacing 2 port reads (started at 2)", "0 bus retries", "exit 0"]),
-            ("firmware: PC that needs a little more spacing", ["--emu", "--race", "3000", "--out", "fw.ppm"],
-             ["-d", "small.bmp"], ["spacing raised to", "spacing 3 port reads (started at 2)", "exit 0"]),
+             ["-d", "small.bmp"], ["spacing 4 port reads (started at 4)", "0 bus retries", "exit 0"]),
+            ("firmware: PC that needs a little more spacing", ["--emu", "--race", "6000", "--out", "fw.ppm"],
+             ["-d", "small.bmp"], ["spacing raised to", "spacing 6 port reads (started at 4)", "exit 0"]),
             ("firmware: PC that needs much more spacing", ["--emu", "--race", "40000", "--out", "fw.ppm"],
-             ["-d", "small.bmp"], ["spacing raised to", "spacing 47 port reads (started at 2)", "exit 0"]),
+             ["-d", "small.bmp"], ["spacing raised to", "spacing 47 port reads (started at 4)", "exit 0"]),
             ("firmware: 20% of accesses fail, random", ["--emu", "--fail", "20", "--rubbish", "random",
-             "--out", "fw.ppm"], ["-v", "small.bmp"], ["spacing 2 port reads", "0% of", "exit 0"]),
+             "--out", "fw.ppm"], ["-v", "small.bmp"], ["spacing 4 port reads", "0% checked lightly", "exit 0"]),
             ("firmware: no failures: light checking", ["--emu", "--out", "fw.ppm"], ["-v", "-d", "small.bmp"],
              ["checking lightly]", "0 bus retries", "exit 0"]),
+            ("firmware: no failures, longer: picture bytes not read back", ["--emu", "--out", "fw.ppm"],
+             ["-v", "-d", "mid.bmp"], ["picture bytes not read back]", "0 bus retries", "exit 0"]),
             ("firmware: failures start later: full checking again", ["--emu", "--fail", "5", "--fail-from",
-             "12000", "--rubbish", "random", "--out", "fw.ppm"], ["-v", "-d", "small.bmp"],
+             "24000", "--rubbish", "random", "--out", "fw.ppm"], ["-v", "-d", "small.bmp"],
              ["checking lightly]", "full checking again]", "exit 0"]),
             ("firmware: PGCWAIT fixes the spacing", ["--emu", "--env", "PGCWAIT=8", "--out", "fw.ppm"],
              ["-d", "small.bmp"], ["spacing 8 port reads (started at 8, from PGCWAIT)", "exit 0"]),
@@ -562,8 +567,9 @@ def firmware(roms, exe):
         ok = ok and bool(rings) and all(r == ("0", "0") for r in rings)
         note = ""
         if ok and "--out" in opts:
+            src, w, h = pics[args[-1]]
             frac, worst = compare(pixels(Image.open(os.path.join(T, "fw.ppm")).convert("RGB")),
-                                  expected("ibm", 96, 72, "rgb", pixels(pic)))
+                                  expected("ibm", w, h, "rgb", pixels(src)))
             note = "screen mismatch %.4f%%" % (100 * frac)
             ok = frac == 0
         report(ok, name, "ibm", note, msg)

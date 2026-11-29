@@ -42,7 +42,7 @@ typedef unsigned long u32;
 /* Major.minor.patch: the patch number goes up with every pushed code
  * change, and after 99 the minor number goes up instead (0.1.99 is
  * followed by 0.2.0). */
-#define VERSION "0.1.11"
+#define VERSION "0.1.12"
 
 #define MAXSCR 2048             /* the largest screen side handled */
 #define MAXW 16000U             /* widest picture: an RGB row fits 64 KB */
@@ -56,7 +56,7 @@ typedef unsigned long u32;
 /*                                                                     */
 /* Every access is preceded by a few reads of port 61h (system control */
 /* port B; reading it changes nothing): ISA I/O cycles that keep       */
-/* accesses microseconds apart: 2 reads to start with, or the number   */
+/* accesses microseconds apart: 4 reads to start with, or the number   */
 /* in the environment variable PGCWAIT (1 to 1000), raised if accesses */
 /* keep failing (see slower).  The IBM PGC needs that: each host       */
 /* access holds its 8088 off the bus (HOLD), and after one ends the    */
@@ -68,8 +68,8 @@ typedef unsigned long u32;
 /* that close together; a 386 does (pgc-gremlin's transcription of the */
 /* processor card logic, sections 2.2-2.5).                            */
 /* ------------------------------------------------------------------ */
-static unsigned gap_reads = 2;  /* port reads before each board access */
-static unsigned gap_first = 2;  /* the number it started at */
+static unsigned gap_reads = 4;  /* port reads before each board access */
+static unsigned gap_first = 4;  /* the number it started at */
 static int gap_fixed;           /* set by PGCWAIT: it stays as it is */
 #define GAP_MAX 64              /* the most it is raised to */
 static u8 last61;               /* the value last read from port 61h */
@@ -301,9 +301,9 @@ static u8 bad_want[8], bad_got[8];
  * on a fast PC, at any spacing (on one 386 with an IBM PGC, about 1
  * write in 12 even at 64 port reads), and are simply repeated: more
  * spacing would only slow every access down, and that 386 is fastest at
- * 2.  So only one access failing twelve times in a row, which shows that
- * accesses are plainly too close, raises it, and then every four more
- * failures of the same access. */
+ * about 4 us.  So only one access failing twelve times in a row, which
+ * shows that accesses are plainly too close, raises it, and then every
+ * four more failures of the same access. */
 static void slower(unsigned o)
 {
     if (gap_fixed || gap_reads >= GAP_MAX)
@@ -351,6 +351,7 @@ static u8 pgc_get(unsigned o)
 static u8 ring[256];            /* the command bytes written */
 static u8 recheck[32];          /* command bytes to check again (bits) */
 static unsigned rechecks;       /* how many bits are set */
+static int recheck_pause;       /* one of them is doubtful: pause first */
 
 /* Light checking: a board on which 2048 writes in a row have stuck at
  * the first try is unlikely to lose one, so a single read-back is
@@ -362,10 +363,21 @@ static unsigned rechecks;       /* how many bits are set */
 static int light;               /* checking lightly now */
 static unsigned clean;          /* writes in a row that stuck at once */
 static unsigned gap_full;       /* the spacing for full checking */
-static unsigned long writes, light_writes;
+static unsigned long writes, light_writes, unread_writes;
+
+/* Trusted: after a further 16384 lightly checked writes with no failure,
+ * picture bytes (the pixels inside IMAGEW packets, which the board
+ * counts but does not interpret) are not read back at all.  A lost one
+ * could only leave one wrong pixel, or one run of the wrong colour.
+ * Every other byte is still checked, and the first failure ends it. */
+#define TRUST_AFTER 16384
+static int trusted;
+static unsigned light_clean;    /* light writes in a row since then */
 
 static void checking(int on)
 {
+    trusted = 0;
+    light_clean = 0;
     if (on == light)
         return;
     light = on;
@@ -381,10 +393,13 @@ static void checking(int on)
             : "  [an access failed: full checking again]\n", LIGHT_AFTER);
 }
 
+static int after_failure;       /* the fast path's write just failed */
+
 static int pgc_put_byte(unsigned o, unsigned v, int wait_check)
 {
     u8 b;
-    int i;
+    int i, failed = after_failure;
+    after_failure = 0;
     ++writes;
     if (light)
         ++light_writes;
@@ -392,12 +407,15 @@ static int pgc_put_byte(unsigned o, unsigned v, int wait_check)
         POKEB(o, v);
         b = PEEKB(o);
         if (b == (u8)v && (light || PEEKB(o) == (u8)v)) {
-            if (i == 0 && !light && ++clean >= LIGHT_AFTER)
+            if (i == 0 && !failed && !light && ++clean >= LIGHT_AFTER)
                 checking(1);
-            if (!doubtful(v))
+            /* A byte that needed retrying, like a doubtful one, is
+             * checked once more later: the failed reads may have
+             * happened to return it. */
+            if (!doubtful(v) && i == 0 && !failed)
                 return 0;
             if (!wait_check)
-                return 1;
+                return doubtful(v) ? 2 : 1;
             io_pause();
             b = pgc_get(o);
             if (b == (u8)v)
@@ -423,8 +441,8 @@ static void pgc_set(unsigned o, unsigned v)
     (void)pgc_put_byte(o, v, 1);
 }
 
-/* A pointer the board owns, read with pgc_get until that agrees with
- * itself.  A doubtful value is only believed when it reads the same
+/* A pointer the board owns (or a reply or error byte it wrote), read
+ * with pgc_get until that agrees with itself.  A doubtful value is only believed when it reads the same
  * eight times, a pause apart (failures can come in bursts), or once it
  * reads as something that is not doubtful.  'got' is 0 if no value could
  * be believed: the caller then takes it that nothing has changed. */
@@ -549,8 +567,8 @@ static void pgc_errors(void)
     if (!got || !in_step(&err_r, w, P_ERR_R))
         return;
     for (n = 0; n < 256 && err_r != w; ++n) {
-        e = pgc_get(P_ERR + err_r);
-        if (e == 0 || e > 11) {
+        e = pgc_ptr(P_ERR + err_r);
+        if (!got || e == 0 || e > 11) {
             ++bad_reads;
             return;
         }
@@ -570,18 +588,17 @@ static void pgc_errors(void)
 static void pgc_send(void)
 {
     unsigned i;
-    int paused = 0;
     if (dead)
         return;
+    if (recheck_pause) {        /* past any burst of failures */
+        io_pause();
+        recheck_pause = 0;
+    }
     for (i = pgc_sent; rechecks && i != pgc_w; i = (i + 1) & 255) {
         if (recheck[i >> 3] & (1 << (i & 7))) {
             --rechecks;
             recheck[i >> 3] &= ~(1 << (i & 7));
-            if (!paused) {
-                io_pause();
-                paused = 1;
-            }
-            if (pgc_get(P_CMD + i) != ring[i]) {
+            if (pgc_get(P_CMD + i) != ring[i] || !got) {
                 ++bus_retries;
                 pgc_set(P_CMD + i, ring[i]);
             }
@@ -596,6 +613,7 @@ static void pgc_send(void)
  * accesses (each of which stops the board's processor) few. */
 static void pgc_put(unsigned b)
 {
+    int k;
     if (dead)
         return;
     if (pgc_room == 0) {
@@ -623,8 +641,12 @@ static void pgc_put(unsigned b)
         }
         ++bus_retries;
         checking(0);
+        after_failure = 1;
     }
-    if (pgc_put_byte(P_CMD + pgc_w, b, 0)) {
+    k = pgc_put_byte(P_CMD + pgc_w, b, 0);
+    if (k) {                    /* 2: doubtful, so pause before */
+        if (k == 2)
+            recheck_pause = 1;
         recheck[pgc_w >> 3] |= 1 << (pgc_w & 7);
         ++rechecks;
     }
@@ -667,8 +689,10 @@ static int pgc_read(u8 *buf, unsigned n, unsigned ticks)
             }
             w = rep_r;
         }
-        if (w != rep_r) {
-            *buf++ = pgc_get(P_REPLY + rep_r);
+        if (w != rep_r)         /* (read with care, like a pointer) */
+            *buf = pgc_ptr(P_REPLY + rep_r);
+        if (w != rep_r && got) {
+            ++buf;
             rep_r = (rep_r + 1) & 255;
             pgc_set(P_REPLY_R, rep_r);
             if (rep_due != ANY && rep_due)
@@ -746,6 +770,7 @@ static int pgc_hello(unsigned ticks)
     pgc_room = 0;
     memset(recheck, 0, sizeof recheck);
     rechecks = 0;
+    recheck_pause = 0;
     rep_due = ANY;              /* (older replies may still come) */
     pgc_put('C');
     pgc_put('X');
@@ -884,6 +909,48 @@ found:
     return 1;
 }
 
+/* -d: how long a port read, and a read and a write of the board, take
+ * on this PC.  Each is counted for two BIOS ticks (109,890 us), the
+ * loop's own time is taken off, and so is the spacing before each
+ * board access.  The write rewrites the error enable flag's value. */
+static u32 count_for(int what)
+{
+    u32 n = 0;
+    u8 t = BIOSTICK();
+    while (BIOSTICK() == t)
+        ;
+    t = (u8)(BIOSTICK() + 2);
+    while (BIOSTICK() != t) {
+        if (what == 1)
+            last61 = (u8)PORT61();
+        else if (what == 2) {
+            GAPS();
+            (void)RAW_PEEKB(P_TYPE);
+        } else if (what == 3) {
+            GAPS();
+            RAW_POKEB(P_ERREN, 1);
+        }
+        ++n;
+    }
+    return n;
+}
+
+static void bus_timing(void)
+{
+    u32 tenths[4], loop;
+    int i;
+    for (i = 0; i < 4; ++i)     /* tenths of a microsecond each */
+        tenths[i] = 1098900L / (count_for(i) | 1);
+    loop = tenths[0];
+    tenths[1] = tenths[1] > loop ? tenths[1] - loop : 0;
+    for (i = 2; i < 4; ++i)
+        tenths[i] = tenths[i] > loop + gap_reads * tenths[1] ?
+                    tenths[i] - loop - gap_reads * tenths[1] : 0;
+    note("  bus timing: a port read %lu.%lu us, a board read %lu.%lu us, "
+         "a board write %lu.%lu us\n", tenths[1] / 10, tenths[1] % 10,
+         tenths[2] / 10, tenths[2] % 10, tenths[3] / 10, tenths[3] % 10);
+}
+
 static int pgc_open(void)
 {
     static const char *const names[5] = {
@@ -954,6 +1021,8 @@ static int pgc_open(void)
     }
     pgc_put(0xED);              /* LUTSAV: keep the LUT for the end */
     pgc_send();
+    if (opt_debug)
+        bus_timing();
     return !dead;
 }
 
@@ -991,10 +1060,29 @@ static u8 rowcmd[7 + MAXSCR + MAXSCR / 128 + 1];        /* one IMAGEW */
  * goes through pgc_put. */
 static void pgc_put_cmd(unsigned n)
 {
-    unsigned k, b, ok, o, quick = 0, quick_light = 0;
+    unsigned k, b, ok, o, quick = 0, quick_light = 0, unread = 0, pix = 0;
+    int is_pix = 0, trust = trusted;    /* (if it starts mid-row: the next) */
     u8 r;
     for (k = 0; k < n; ++k) {
         b = rowcmd[k];
+        /* After the 7-byte header come packets: a byte below 80h and one
+         * picture byte, or 80h+n and n+1 picture bytes. */
+        if (trust && k >= 7) {
+            is_pix = pix != 0;
+            if (pix)
+                --pix;
+            else
+                pix = b < 0x80 ? 1 : b - 0x7F;
+        }
+        if (is_pix && trusted && pgc_room != 0 && (pgc_w & 63) != 63) {
+            ring[pgc_w] = (u8)b;
+            GAPS();
+            RAW_POKEB(P_CMD + pgc_w, b);
+            pgc_w = (pgc_w + 1) & 255;
+            --pgc_room;
+            ++unread;
+            continue;
+        }
         if (pgc_room != 0 && (pgc_w & 63) != 63 && !doubtful(b)) {
             o = P_CMD + pgc_w;
             ring[pgc_w] = (u8)b;
@@ -1010,9 +1098,14 @@ static void pgc_put_cmd(unsigned n)
                 pgc_w = (pgc_w + 1) & 255;
                 --pgc_room;
                 ++quick;
-                if (light)
+                if (light) {
                     ++quick_light;
-                else if (++clean >= LIGHT_AFTER)
+                    if (!trusted && ++light_clean >= TRUST_AFTER) {
+                        trusted = 1;
+                        note("  [%u more writes stuck: picture bytes not "
+                             "read back]\n", TRUST_AFTER);
+                    }
+                } else if (++clean >= LIGHT_AFTER)
                     checking(1);
                 continue;
             }
@@ -1024,11 +1117,13 @@ static void pgc_put_cmd(unsigned n)
             }
             clean = 0;
             checking(0);
+            after_failure = 1;
         }
         pgc_put(b);
     }
-    writes += quick;
+    writes += quick + unread;
     light_writes += quick_light;
+    unread_writes += unread;
 }
 
 static void pgc_row(unsigned y, unsigned x, const u8 *p, unsigned n)
@@ -2783,14 +2878,16 @@ int main(int argc, char **argv)
         return 1;
     }
     setvbuf(fp, NULL, _IOFBF, 4096);
-    /* The spacing (port reads before each board access) starts at 2;
-     * PGCWAIT sets it instead, for good. */
+    /* The spacing (port reads before each board access) starts at 4,
+     * about 4 us (on one 386 with an IBM PGC, about the fastest: closer
+     * accesses fail more often, and leave the board's 8088 too little
+     * time); PGCWAIT sets it instead, for good. */
     if (getenv("PGCWAIT") != NULL) {
         gap_reads = (unsigned)atoi(getenv("PGCWAIT"));
         gap_fixed = 1;
     }
     if (gap_reads < 1 || gap_reads > 1000) {
-        gap_reads = 2;
+        gap_reads = 4;
         gap_fixed = 0;
     }
     gap_first = gap_reads;
@@ -2832,8 +2929,10 @@ int main(int argc, char **argv)
         if (board == PGC) {
             say("Bus:     %lu bus retries, %lu bad pointer reads, spacing %u port reads\n",
                 bus_retries, bad_reads, gap_reads);
-            say("Checks:  %lu%% of %lu writes checked lightly (one read-back)\n",
-                writes ? light_writes * 100 / writes : 0, writes);
+            say("Checks:  %lu writes: %lu%% checked lightly (one read-back), "
+                "%lu%% picture bytes not read back\n", writes,
+                writes ? light_writes * 100 / writes : 0,
+                writes ? unread_writes * 100 / writes : 0);
         }
         if (shown) {
             say("Picture: %s %ux%u, shown %ux%u\n",

@@ -21,8 +21,8 @@ also be written `/c`, `/g` and so on.
 
 ## Download
 
-[downloads/pgcimg-0.1.11.zip](downloads/pgcimg-0.1.11.zip) holds `pgcimg.exe`
-0.1.11, built with OpenWatcom as described under [Building](#building), and
+[downloads/pgcimg-0.1.12.zip](downloads/pgcimg-0.1.12.zip) holds `pgcimg.exe`
+0.1.12, built with OpenWatcom as described under [Building](#building), and
 the license. Unzip it on the DOS machine (PKUNZIP 2.04g or later, or any
 unzip) and run `pgcimg`.
 
@@ -68,16 +68,20 @@ PGC (see Credits).
   time can therefore be ended at once without reaching the board's RAM: the
   write is lost, or the read returns rubbish. An XT never makes two accesses
   that close together, but a 386 does. PGCIMG therefore makes ISA I/O cycles
-  (reads of port 61h) before every access to the board: two of them. The
-  environment variable `PGCWAIT` (1 to 1000, for example `set PGCWAIT=16`)
-  sets another number, which then stays as it is. Without it, the spacing
+  (reads of port 61h) before every access to the board: four of them, about
+  4 µs. On a 386 with an IBM PGC that is about the fastest: closer accesses
+  fail more often, and leave the board's 8088 too little time to run its
+  commands. (Up to 0.1.10, each port read was a library call taking about
+  twice as long, so 2 then meant what 4 means now.) The environment
+  variable `PGCWAIT` (1 to 1000, for example `set PGCWAIT=16`) sets another
+  number, which then stays as it is. Without it, the spacing
   rises by a quarter, up to 64, if one access fails twelve times in a row,
   and again every four failures after that. That only happens where
   accesses are plainly too close.
 - Some accesses fail on a fast PC at any spacing. On one 386 with an IBM
-  PGC, about 1 write in 12 still failed at 64 port reads. More spacing
-  would then only slow every access down, and that 386 was fastest at 2.
-  PGCIMG checks every access to a PGC so that the failures do not matter:
+  PGC, about 1 write in 12 still failed at 64 port reads. Spacing beyond
+  the best then only slows every access down. PGCIMG checks every access to
+  a PGC so that the failures do not matter:
   - Every byte written must read back correctly twice, or it is written
     again, and every byte read must read the same three times in a row.
   - Once 2,048 writes in a row have stuck at the first try, one read-back
@@ -87,11 +91,19 @@ PGC (see Credits).
     Matrox board or an IBM PGC in an XT, runs lightly checked almost all
     the time. (One port read stays, so that a failed read returns the port
     value rather than the byte just written.)
+  - After a further 16,384 lightly checked writes with no failure, picture
+    bytes are not read back at all. These are the pixels inside `IMAGEW`
+    packets, which the board counts but does not interpret, so a lost one
+    could only leave one wrong pixel, or one run of the wrong colour. Every
+    other byte is still checked, and the first failure brings back full
+    checking. A PC and board that do lose writes never get this far.
   - A read that fails returns what is left on the PC's data bus: FFh, or the
     value of the port 61h read just before it. A byte with one of those
     values may therefore not have come from the board, so it is checked
     again after a pause. For a command byte, that happens just before the
-    byte is handed to the board.
+    byte is handed to the board. So does a byte that needed retrying, since
+    the failed reads around it may have happened to return it. Replies and
+    error codes are read with the same care.
   - PGCIMG keeps its own copy of every pointer it owns, and checks the ones
     the board owns. The board's command read pointer only moves forward,
     and never past what it was given. Believing a misread one would let new
@@ -116,11 +128,12 @@ PGC (see Credits).
   sets the pace. The time spent sending rows is shown too; the rest is reading
   and decoding the file. `-d` also shows each rise of the spacing, each change
   of checking, the first few failed writes with what came back, and the first
-  errors the board reports. To find the fastest spacing for a PC, try a few
-  `PGCWAIT` values and compare the times. If retries are many at every
+  errors the board reports, and measures how long a port read and a board read
+  and write take ("bus timing"). To find the fastest spacing for a PC, try a
+  few `PGCWAIT` values and compare the times. If retries are many at every
   spacing, the bus timing is the cause. Lowering the ISA bus clock to about
-  8 MHz, adding wait states for 8-bit memory cycles, or turning off "fast"
-  bus options in the BIOS setup may then help.
+  8 MHz, adding wait states for 8-bit memory cycles, or turning off "fast" bus
+  options in the BIOS setup may then help.
 - If the board stops answering while its picture is on show, PGCIMG sets the
   cold restart flag. The board then starts afresh on the emulator display,
   so the PC's text comes back without a reboot, and PGCIMG says so. (A PC
@@ -276,12 +289,14 @@ A 640 × 480 picture needs well under 100 KB of buffers.
 
 On an 8088, decoding is slow. In the emulator, at roughly an XT's speed, a
 640 × 480 24-bit BMP takes about two and a half minutes; JPEG and PNG take
-longer. At 386 speed it takes about 12 seconds, or 16 with an IBM PGC that
-loses about 3% of its accesses. On the emulated IBM PGC, a few of those
-seconds are the board's own pace: its 8 MHz 8088 draws every pixel. BMP is
-fastest. A large picture is shrunk to the screen, but JPEG and
-PNG must still decode every row. Only BMP skips rows that will not be shown.
-Pictures near the limits above are practical only on much faster machines.
+longer. At 386 speed it takes about 11 seconds on a board that never fails. On
+the emulated IBM PGC, about 4 of those seconds are the board's own pace: its
+8 MHz 8088 draws every pixel. Real boards and PCs differ: on a real 386 with a
+PG-640A, 0.1.11 took 35 seconds, most of it in bus cycles; `-d` measures how
+long each access takes ("bus timing"). BMP is fastest. A large picture is
+shrunk to the screen, but JPEG and PNG must still decode every row. Only BMP
+skips rows that will not be shown. Pictures near the limits above are practical
+only on much faster machines.
 
 ### Processors
 
@@ -357,7 +372,7 @@ The ROMs are IBM copyright and are not included: `6137323.u44` (CRC32
 - **The PGC's 8088** runs the 1984 firmware and shares its 2 KB RAM with the
   PC at C6000h.
 
-The tests run `pgcimg.exe` on it 19 times. Each run must also hand the board
+The tests run `pgcimg.exe` on it 20 times. Each run must also hand the board
 exactly the command bytes PGCIMG meant, without writing over any it has not
 run yet (the tool checks both), and the board must report no errors:
 
@@ -368,15 +383,16 @@ run yet (the tool checks both), and the board must report no errors:
   still be exact.
 - **Two runs in a row (`--runs 2`):** the second, on the board as the first
   left it, must also succeed.
-- **An XT-class PC (`--mips 0.4`):** the spacing must stay at 2, with no
+- **An XT-class PC (`--mips 0.4`):** the spacing must stay at 4, with no
   retries.
-- **PCs that need more spacing (`--race 3000`, `--race 40000`):** accesses
-  less than 3 or 40 µs apart are cut short. The spacing must rise from 2 to
-  3, or to 47, and the screen must still be exact.
+- **PCs that need more spacing (`--race 6000`, `--race 40000`):** accesses
+  less than 6 or 40 µs apart are cut short. The spacing must rise from 4 to
+  6, or to 47, and the screen must still be exact.
 - **A fifth of all accesses failing at random (`--fail 20`):** the screen
-  must still be exact, the spacing must stay at 2, and no write may be
+  must still be exact, the spacing must stay at 4, and no write may be
   checked lightly.
-- **No failures:** light checking must start.
+- **No failures:** light checking must start; with a longer picture, so
+  must leaving picture bytes unread.
 - **Failures that start later (`--fail-from`):** full checking must come
   back, and the screen must still be exact.
 - **`PGCWAIT=8` (`--env`):** the spacing must stay at 8.
@@ -405,10 +421,12 @@ The OpenWatcom build of `pgcimg.c` compiles without warnings.
 On real hardware, PGCIMG has so far been tried on a 386:
 
 - **IBM PGC:** some accesses fail at any spacing, which is why every access
-  is checked. With the checks, pictures show correctly, fastest at a
-  spacing of 2.
+  is checked. With the checks, pictures show correctly, fastest at about
+  4 µs between accesses. (0.1.11 put accesses much closer together and was
+  slower on it.)
 - **Matrox PG-640A (PGC):** no failures: 99% of writes are checked lightly,
-  and PGCIMG hardly ever waits for the board.
+  and PGCIMG hardly ever waits for the board. A 640 × 480 photo took 35 s
+  with 0.1.11, nearly all of it in bus cycles.
 - **Matrox PG-641 (LIB Shell):** pictures show correctly, and quickly.
 
 Still to be confirmed:
