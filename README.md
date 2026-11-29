@@ -77,6 +77,58 @@ reports (640 × 480 to 2048 × 2048).
   PGCIMG does the same: it makes room for a whole row, then writes its
   words in one tight loop.
 
+### What Matrox's Windows driver does on LIB Shell boards
+
+Matrox's PG-Series Windows 3.1 display drivers (No. 1434-100, rev 1.00,
+January 1993: `PGX1_8P.DRV` for 8-bit boards, `PGX1_4P.DRV` for 4-bit ones)
+were examined by disassembly. They are built on Microsoft's Video Seven
+sample driver. PGCIMG does not use what follows yet; it is recorded for
+later work.
+
+- **No hidden commands.** Every LIB Shell opcode the driver sends is in the
+  Command Reference. Bit maps kept on the board use `LSCBM`, `LSSBM`, `LSFBM`
+  (the raw pixels follow the opcode), `LSCPBMMS` and `LSRBM`. Screen copies
+  use `KRHWCPSS`; colours and raster operations use `KRHWSFCOL`,
+  `KRHWSBCOL`, `KRHWSTDEF` and `KRHWSBOP`. The cursor uses `KRGCEN`, `KRGCDI`
+  and `KRGCFR`. `KRIOSSMODE` only sets how raster data is byte- and
+  bit-swapped.
+- **The board's window is 8 KB or more, not 1 KB.** The driver maps 12 KB
+  from the board's segment. It finds the board by trying C600h, then every
+  1 KB up to D000h, checking that the host interface's address register
+  steps after a read. Its README tells users to keep memory managers off
+  everything below C800h.
+- **Colour pictures go straight into the frame buffer**, not through the
+  command FIFO. The Command Reference describes this "4 Kbyte window" under
+  `KRHWSDIRECT`, but leaves its registers to a board manual. The driver
+  shows them (offsets from the board's segment):
+
+  | Offset | What it is |
+  | --- | --- |
+  | 1000h–1FFFh | the 4 KB video memory window |
+  | 3ACh (word) | PAGE: where the window starts in the frame buffer, in 256-byte units |
+  | 3AEh (byte) | MODE: bit 6 clear enables the window |
+
+  To use it, the driver sends `KRHWSDIRECT 10h` (8 bits a pixel, planes 0 to
+  7), then `LSNOOP`, and waits for the command FIFO to empty. It also keeps
+  the cursor disabled or frozen. For each row y it then writes y × 8 to PAGE,
+  because a row is 2048 bytes on these boards, and writes the row's pixels
+  at 1000h + x: single bytes, or words (two pixels each) at even addresses.
+- **The command FIFO** is mapped over 64 words, 320h–39Fh. The driver writes
+  up to 64 words at a time with `REP MOVSW`; Matrox's DOS library uses 56.
+  It keeps its own count of free words. Only when that runs out does it
+  read the FIFO count, through the host interface (GSP address 0018_0000h),
+  until two reads agree.
+- **What it would mean for PGCIMG.** Through the window, two pixels still
+  cost one 16-bit write, the same as `LSWRRST`. The window would only save
+  the LIB Shell's own work on the board, and PGCIMG's room checks. It would
+  only help if the shell cannot keep up with the PC, which has yet to be
+  measured. It also needs care:
+  - The row size and PAGE units come from a driver written for
+    1280 × 1024 boards. Other boards, such as the PG-641, may differ;
+    `LSINQSYS` words 5 and 6 give the frame buffer's size.
+  - 4-bit boards need another access mode.
+  - MODE must be put back as it was found.
+
 ### Hardware notes
 
 These come from testglobe's PGC driver and from pgc-gremlin's study of the IBM
@@ -173,9 +225,18 @@ PGC (see Credits).
   tell, and PGCIMG asks once more before restarting it. (Once, on a 386, an
   Esc left the picture on show with its colours already restored.)
 - Turn off BIOS shadowing and caching of C0000h–C7FFFh (often labelled "video
-  BIOS shadow" or "video BIOS cacheable"), and keep memory managers off
-  C6000h–C67FFh (for EMM386, `X=C600-C67F`). Otherwise the PC reads a copy
-  of the communication area, or writes miss the board. PGCIMG then says
+  BIOS shadow" or "video BIOS cacheable"), and keep memory managers off every
+  address the board decodes:
+  - **IBM PGC and PGC-compatible boards:** C6000h–C67FFh, which covers the
+    communication area at both addresses PGCIMG tries, C6000h and C6400h
+    (for EMM386, `X=C600-C67F`).
+  - **PG Series 1 (LIB Shell) boards:** C6000h–C7FFFh, as Matrox's own
+    drivers require ("not below C800"), since the board decodes more than
+    the 1 KB that PGCIMG uses (for EMM386, `X=C600-C7FF`). For a board moved
+    elsewhere with `PG1281`, exclude 8 KB from its segment.
+
+  `X=C600-C7FF` suits every board at C600h. Without these exclusions, the PC
+  reads a copy of the communication area, or writes miss the board. PGCIMG then says
   "writes to the PGC's memory do not stick", or the board misreads its
   commands and stops answering.
 - The board stretches every host bus cycle. If it is unreliable in a fast
@@ -520,7 +581,11 @@ code.
   [unicorn](https://www.unicorn-engine.org/) CPU emulator.
 - **Manuals:** *IBM Professional Graphics Controller Technical Reference*
   (1984); Matrox *PG-640A User's Manual* (1987); Matrox *LIB Shell Command
-  Reference Manual* (1989) and the Matrox PG Series 1 C binding source (1990).
+  Reference Manual* (1989) and the Matrox PG Series 1 C binding source (1990),
+  including its low-level `IOPUTBUF.ASM`.
+- **Matrox's PG-Series Windows 3.1 display drivers** (No. 1434-100, 1993),
+  from the same [Matrox software](https://archive.org/details/matrox-pg-series)
+  collection, examined by disassembly for how they use the board.
 - **Inflate** decodes Huffman codes by the method of Mark Adler's `puff.c`
   (zlib distribution). It follows RFC 1950/1951 and the PNG specification.
 - **JPEG** follows ITU-T T.81 and JFIF. The IDCT is the Arai–Agui–Nakajima
