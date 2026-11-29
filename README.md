@@ -12,7 +12,8 @@ to the .BMP. No C bindings for LibShell are need, the opcodes are sent directly
 to the boards without the library being linked.
 
 This is a preliminary release made with AI coding. It has been tested on real
-hardware of each type and seems to work properly.
+hardware of each type (IBM PGC, Matrox PG-640A and Matrox PG-641 specifically),
+and seems to work properly.
 
 ```text
 PGCIMG [-c] [-g] [-n] [-v] [-d] picture
