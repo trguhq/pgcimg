@@ -5,6 +5,11 @@ Professional Graphics Controller (PGC) or a Matrox PG board. It runs on any PC
 from an IBM XT (8088, no FPU, 640 KB) upwards. It is one C source file that
 builds with Borland/Turbo C, Microsoft C and OpenWatcom.
 
+PGCIMG aims to expand upon PGCBMP by John Elliott. Taking a fresh start, it
+broadens support to other "PG" clone cards, works with 386-speed computers on
+the IBM PGC which previously did not work, and adds compact .JPEG and .PNG support
+to the .BMP.
+
 ```text
 PGCIMG [-c] [-g] [-n] [-v] [-d] picture
 PGCIMG -r
