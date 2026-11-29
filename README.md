@@ -97,14 +97,64 @@ BMP. PNG checksums are not checked.
 
 ### Memory and speed
 
-PGCIMG is about 36 KB and uses no floating point. It needs the 32 KB PNG
-window, a few picture rows, and for JPEG one row of 8 × 8 blocks (16 rows for
-2× subsampling). A 640 × 480 picture needs well under 100 KB besides the
-program. Pictures up to 16,000 pixels wide are accepted if memory allows.
+PGCIMG uses no floating point. Loaded, it takes 55,632 bytes: 32.6 KB of code
+and 23 KB of tables, other data and stack. With the 256-byte PSP and all
+640 KB free, about 599 KB is left for picture buffers.
 
-On an 8088, JPEG and PNG decoding is slow: expect minutes for a
-640 × 480 photo. BMP is fastest. Rows that will not appear on the screen are
-skipped, so shrinking a large picture costs less than its size suggests.
+The decoders never hold a whole picture. They decode a few rows at a time and
+send each one to the board. So the memory a picture needs depends on its
+width, not its height:
+
+- **BMP:** one row.
+- **PNG:** its 32 KB decompression window, the current and previous raw rows,
+  and one converted row.
+- **JPEG:** one band of 8 × 8 blocks (16 rows tall with 2× vertical
+  subsampling), plus one converted row.
+
+In a 16-bit program each buffer must also fit in a 64 KB segment. That
+limits widths to 16,000 pixels (an RGB row is then 48,000 bytes). Heights are
+limited to 65,000 rows for BMP and PNG, and 65,535 for JPEG (the format's own
+maximum).
+
+The largest pictures accepted, and the picture buffers they need, as measured
+with the simulated boards described under [Testing](#testing). One pixel wider
+is refused as "unsupported picture size".
+
+| Picture | Largest | Buffers | Limited by |
+| --- | --- | --- | --- |
+| BMP, any bit depth | 16,000 × 65,000 | 48 KB (16 KB at 8 bits or fewer) | width and height limits |
+| PNG, 8 bits or fewer, any colour type | 16,000 × 65,000 | up to 209 KB (RGBA) | width and height limits |
+| PNG, 16-bit grey or grey and alpha | 16,000 × 65,000 | under 209 KB | width and height limits |
+| PNG, 16-bit RGB | 10,833 × 65,000 | 195 KB | a raw row (6 bytes a pixel) must fit 64 KB |
+| PNG, 16-bit RGBA | 8,124 × 65,000 | 187 KB | a raw row (8 bytes a pixel) must fit 64 KB |
+| JPEG, grey | 16,000 × 65,535 | 128 KB | width limit, JPEG's height |
+| JPEG, colour 4:2:2 | 16,000 × 65,535 | 304 KB | width limit, JPEG's height |
+| JPEG, colour 4:4:4 or 4:2:0 | 16,000 × 65,535 | 432 KB | width limit, JPEG's height |
+| JPEG, colour 4:4:0 (uncommon) | 16,000 × 65,535 | 560 KB | width limit, JPEG's height |
+
+About 4 KB more goes to the file buffer in every case. So with 640 KB free,
+memory never decides the limit for ordinary pictures; the 64 KB rule does.
+
+Memory runs out first in these cases, and PGCIMG reports "not enough memory"
+before touching the board:
+
+- **Rare JPEG sampling layouts.** If all three components are 1 × 2, the
+  limit is about 11,600 pixels wide. For the largest legal MCU of 10 blocks,
+  it is about 13,800.
+- **Machines with less free memory.** DOS and drivers usually leave 550 to
+  620 KB. With 560 KB free, a 4:4:0 JPEG fits up to about 14,600 pixels wide.
+  Everything else in the table still fits.
+
+The disk can limit huge BMPs first. A FAT16 file cannot exceed 2 GB, so a
+24-bit BMP 16,000 pixels wide stops at about 44,700 rows, and a 32-bit one at
+about 33,500. DOS 3.x partitions (32 MB) are far smaller still.
+
+A 640 × 480 picture needs well under 100 KB of buffers.
+
+On an 8088, JPEG and PNG decoding is slow: expect minutes for a 640 × 480
+photo. BMP is fastest. A large picture is shrunk to the screen, but JPEG and
+PNG must still decode every row. Only BMP skips rows that will not be shown.
+Pictures near the limits above are practical only on much faster machines.
 
 ## Building
 
