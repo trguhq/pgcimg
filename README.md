@@ -63,6 +63,8 @@ reports (640 × 480 to 2048 × 2048).
 - **LIB Shell boards.** The LIB Shell board-side code must already be loaded,
   for example with `c:\pg\ls\pgdown1 c:\pg\ls\ls.out`, as [Matrox's software](https://archive.org/details/matrox-pg-series) describes. If the board is not at C600h, set its segment in the
   environment as for Matrox's own programs, for example `set PG1281=0xCE00`.
+
+See [Hardware](hardware.md) for more information on board specifics.
    
 ## Pictures
 
