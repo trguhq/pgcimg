@@ -21,8 +21,8 @@ also be written `/c`, `/g` and so on.
 
 ## Download
 
-[downloads/pgcimg-0.1.10.zip](downloads/pgcimg-0.1.10.zip) holds `pgcimg.exe`
-0.1.10, built with OpenWatcom as described under [Building](#building), and
+[downloads/pgcimg-0.1.11.zip](downloads/pgcimg-0.1.11.zip) holds `pgcimg.exe`
+0.1.11, built with OpenWatcom as described under [Building](#building), and
 the license. Unzip it on the DOS machine (PKUNZIP 2.04g or later, or any
 unzip) and run `pgcimg`.
 
@@ -81,10 +81,12 @@ PGC (see Credits).
   - Every byte written must read back correctly twice, or it is written
     again, and every byte read must read the same three times in a row.
   - Once 2,048 writes in a row have stuck at the first try, one read-back
-    is enough, which saves a third of the accesses ("light checking"). The
-    first write that fails brings back full checking until the next 2,048.
-    A board that never fails, such as a Matrox board or an IBM PGC in an
-    XT, then runs lightly checked almost all the time.
+    and one port read of spacing are enough ("light checking"). The first
+    write that fails, or a pointer that cannot be right, brings back full
+    checking until the next 2,048. A board that never fails, such as a
+    Matrox board or an IBM PGC in an XT, runs lightly checked almost all
+    the time. (One port read stays, so that a failed read returns the port
+    value rather than the byte just written.)
   - A read that fails returns what is left on the PC's data bus: FFh, or the
     value of the port 61h read just before it. A byte with one of those
     values may therefore not have come from the board, so it is checked
@@ -111,13 +113,14 @@ PGC (see Credits).
   pointers misread, the final spacing, the share of writes checked lightly,
   and the time taken to read and send the picture, with how much of it was
   spent waiting for the board. Little waiting means PGCIMG, not the board,
-  sets the pace. `-d` also shows each rise of the spacing, each change of
-  checking, the first few failed writes with what came back, and the first
-  errors the board reports. To find the fastest spacing for a PC, try a
-  few `PGCWAIT` values and compare the times. If retries are many at every spacing, the bus timing is the
-  cause. Lowering the ISA bus clock to about 8 MHz, adding wait states for
-  8-bit memory cycles, or turning off "fast" bus options in the BIOS setup
-  may then help.
+  sets the pace. The time spent sending rows is shown too; the rest is reading
+  and decoding the file. `-d` also shows each rise of the spacing, each change
+  of checking, the first few failed writes with what came back, and the first
+  errors the board reports. To find the fastest spacing for a PC, try a few
+  `PGCWAIT` values and compare the times. If retries are many at every
+  spacing, the bus timing is the cause. Lowering the ISA bus clock to about
+  8 MHz, adding wait states for 8-bit memory cycles, or turning off "fast"
+  bus options in the BIOS setup may then help.
 - If the board stops answering while its picture is on show, PGCIMG sets the
   cold restart flag. The board then starts afresh on the emulator display,
   so the PC's text comes back without a reboot, and PGCIMG says so. (A PC
@@ -217,9 +220,9 @@ BMP. PNG checksums are not checked.
 
 ### Memory and speed
 
-PGCIMG uses no floating point. Loaded, it takes 55,632 bytes: 32.6 KB of code
-and 23 KB of tables, other data and stack. With the 256-byte PSP and all
-640 KB free, about 599 KB is left for picture buffers.
+PGCIMG uses no floating point. Loaded, it takes 66,144 bytes: 37.6 KB of code
+and 28.5 KB of tables, other data and stack. With the 256-byte PSP and all
+640 KB free, about 589 KB is left for picture buffers.
 
 The decoders never hold a whole picture. They decode a few rows at a time and
 send each one to the board. So the memory a picture needs depends on its
@@ -259,10 +262,10 @@ Memory runs out first in these cases, and PGCIMG reports "not enough memory"
 before touching the board:
 
 - **Rare JPEG sampling layouts.** If all three components are 1 × 2, the
-  limit is about 11,600 pixels wide. For the largest legal MCU of 10 blocks,
-  it is about 13,800.
+  limit is about 11,400 pixels wide. For the largest legal MCU of 10 blocks,
+  it is about 13,600.
 - **Machines with less free memory.** DOS and drivers usually leave 550 to
-  620 KB. With 560 KB free, a 4:4:0 JPEG fits up to about 14,600 pixels wide.
+  620 KB. With 560 KB free, a 4:4:0 JPEG fits up to about 14,300 pixels wide.
   Everything else in the table still fits.
 
 The disk can limit huge BMPs first. A FAT16 file cannot exceed 2 GB, so a
@@ -272,7 +275,10 @@ about 33,500. DOS 3.x partitions (32 MB) are far smaller still.
 A 640 × 480 picture needs well under 100 KB of buffers.
 
 On an 8088, decoding is slow. In the emulator, at roughly an XT's speed, a
-640 × 480 24-bit BMP took about four minutes; JPEG and PNG take longer. BMP is
+640 × 480 24-bit BMP takes about two and a half minutes; JPEG and PNG take
+longer. At 386 speed it takes about 12 seconds, or 16 with an IBM PGC that
+loses about 3% of its accesses. On the emulated IBM PGC, a few of those
+seconds are the board's own pace: its 8 MHz 8088 draws every pixel. BMP is
 fastest. A large picture is shrunk to the screen, but JPEG and
 PNG must still decode every row. Only BMP skips rows that will not be shown.
 Pictures near the limits above are practical only on much faster machines.
@@ -401,12 +407,13 @@ On real hardware, PGCIMG has so far been tried on a 386:
 - **IBM PGC:** some accesses fail at any spacing, which is why every access
   is checked. With the checks, pictures show correctly, fastest at a
   spacing of 2.
+- **Matrox PG-640A (PGC):** no failures: 99% of writes are checked lightly,
+  and PGCIMG hardly ever waits for the board.
 - **Matrox PG-641 (LIB Shell):** pictures show correctly, and quickly.
 
 Still to be confirmed:
 
-- the PG-640A and the other PGC-compatible Matrox boards, and Matrox's
-  `LUTX` colours;
+- the other PGC-compatible Matrox boards, and Matrox's `LUTX` colours;
 - the PG2-1281 and the other LIB Shell boards;
 - an XT, where the spacing should never need to rise;
 - the best spacing on other fast PCs.

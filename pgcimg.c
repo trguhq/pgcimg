@@ -42,7 +42,7 @@ typedef unsigned long u32;
 /* Major.minor.patch: the patch number goes up with every pushed code
  * change, and after 99 the minor number goes up instead (0.1.99 is
  * followed by 0.2.0). */
-#define VERSION "0.1.10"
+#define VERSION "0.1.11"
 
 #define MAXSCR 2048             /* the largest screen side handled */
 #define MAXW 16000U             /* widest picture: an RGB row fits 64 KB */
@@ -80,6 +80,7 @@ static u8 far *win;
 #define PORT61()    inportb(0x61)
 #else
 #define PORT61()    inp(0x61)
+#pragma intrinsic(inp)          /* (an IN instruction, not a call) */
 #endif
 
 static void gap_wait(void)
@@ -95,12 +96,21 @@ static void gap_wait(void)
 #define POKEB(o, v) (GAP(), ((volatile u8 far *)win)[o] = (u8)(v))
 /* Word accesses are only for the LIB Shell's 16-bit host interface: on
  * an 8-bit board the PC would split them into two back-to-back cycles. */
+#define RAW_PEEKB(o)    (((volatile u8 far *)win)[o])     /* (no spacing) */
+#define RAW_POKEB(o, v) (((volatile u8 far *)win)[o] = (u8)(v))
 #define PEEKW(o)    (GAP(), *(volatile u16 far *)(win + (o)))
 #define POKEW(o, v) (GAP(), *(volatile u16 far *)(win + (o)) = (u16)(v))
 /* The BIOS tick count at 0040:006Ch, and its low byte. */
 #define BIOSTICKS() (*(volatile u32 far *)0x0040006CL)
 #define BIOSTICK()  (*(volatile u8 far *)0x0040006CL)
 #endif
+#ifndef RAW_PEEKB
+#define RAW_PEEKB(o)    PEEKB(o)
+#define RAW_POKEB(o, v) POKEB(o, v)
+#endif
+/* The spacing, written out where speed matters (gap_wait is a call). */
+#define GAPS() do { unsigned g_; for (g_ = gap_reads; g_ != 0; --g_) \
+                        last61 = (u8)PORT61(); } while (0)
 
 /* Pause for roughly 64 microseconds whatever the CPU speed: each read of
  * port 61h (system control port B; reading it changes nothing) is an ISA
@@ -306,7 +316,10 @@ static void slower(unsigned o)
 }
 
 /* A byte from the board: the same value three reads in a row, since a
- * failed read can return the same rubbish twice. */
+ * failed read can return the same rubbish twice.  'got' says whether it
+ * did; if not, the value is only the last read. */
+static int got;
+
 static u8 pgc_get(unsigned o)
 {
     u8 a = PEEKB(o), b;
@@ -321,6 +334,7 @@ static u8 pgc_get(unsigned o)
             same = 1;
         }
     }
+    got = same >= 3;
     return a;
 }
 
@@ -328,10 +342,7 @@ static u8 pgc_get(unsigned o)
  * what is left on the PC's data bus: FFh, or the value of the port 61h
  * read just before it.  A byte read with one of those values may not
  * come from the board at all. */
-static int doubtful(unsigned v)
-{
-    return v == 0xFF || v == last61;
-}
+#define doubtful(v) ((u8)(v) == 0xFF || (u8)(v) == last61)
 
 /* A byte to the board: written until it reads back twice.  If the
  * byte's value is doubtful, a failed read could have looked like a good
@@ -339,23 +350,35 @@ static int doubtful(unsigned v)
  * or, for command bytes, just before they are handed to the board. */
 static u8 ring[256];            /* the command bytes written */
 static u8 recheck[32];          /* command bytes to check again (bits) */
+static unsigned rechecks;       /* how many bits are set */
 
 /* Light checking: a board on which 2048 writes in a row have stuck at
  * the first try is unlikely to lose one, so a single read-back is
- * enough.  (The spacing stays: it keeps reads sound, and makes a failed
- * read return the port value, not the byte just written.)  The first
- * failure brings back full checking, until the next 2048. */
+ * enough, with one port read of spacing (not none: a failed read must
+ * return the port value, not the byte just written).  The first failed
+ * write, or impossible pointer, brings back full checking and its
+ * spacing, until the next 2048. */
 #define LIGHT_AFTER 2048
 static int light;               /* checking lightly now */
 static unsigned clean;          /* writes in a row that stuck at once */
+static unsigned gap_full;       /* the spacing for full checking */
 static unsigned long writes, light_writes;
 
 static void checking(int on)
 {
+    if (on == light)
+        return;
     light = on;
     clean = 0;
+    if (!gap_fixed) {
+        if (on) {
+            gap_full = gap_reads;
+            gap_reads = 1;
+        } else
+            gap_reads = gap_full;
+    }
     note(on ? "  [%u writes in a row stuck: checking lightly]\n"
-            : "  [a write failed: full checking again]\n", LIGHT_AFTER);
+            : "  [an access failed: full checking again]\n", LIGHT_AFTER);
 }
 
 static int pgc_put_byte(unsigned o, unsigned v, int wait_check)
@@ -400,18 +423,28 @@ static void pgc_set(unsigned o, unsigned v)
     (void)pgc_put_byte(o, v, 1);
 }
 
-/* A pointer the board owns.  A doubtful value is only believed when a
- * second read after a pause agrees. */
+/* A pointer the board owns, read with pgc_get until that agrees with
+ * itself.  A doubtful value is only believed when it reads the same
+ * eight times, a pause apart (failures can come in bursts), or once it
+ * reads as something that is not doubtful.  'got' is 0 if no value could
+ * be believed: the caller then takes it that nothing has changed. */
 static u8 pgc_ptr(unsigned o)
 {
-    u8 v = pgc_get(o);
-    int i;
-    for (i = 0; i < 8 && doubtful(v); ++i) {
+    u8 v = pgc_get(o), b;
+    int i, same = got;
+    for (i = 0; i < 32 && (!same || (doubtful(v) && same < 8)); ++i) {
         io_pause();
-        if (pgc_get(o) == v)
-            break;
-        v = pgc_get(o);
+        b = pgc_get(o);
+        if (!got)
+            same = 0;
+        else if (same && b == v)
+            ++same;
+        else {
+            v = b;
+            same = 1;
+        }
     }
+    got = same && (!doubtful(v) || same >= 8);
     return v;
 }
 
@@ -447,6 +480,8 @@ static unsigned pgc_cmd_r(void)
     int i;
     for (i = 0; i < 32; ++i) {
         r = pgc_ptr(P_CMD_R);
+        if (!got)
+            return pgc_r;
         /* A doubtful value is taken as no progress yet: a board with
          * more to run soon moves on from it.  At the end of what was
          * sent, it is believed once eight polls in a row agree. */
@@ -464,6 +499,7 @@ static unsigned pgc_cmd_r(void)
             return r;
         }
         ++bad_reads;
+        checking(0);
         if (i >= 11 && (i - 11) % 4 == 0)
             slower(P_CMD_R);
     }
@@ -496,6 +532,7 @@ static int in_step(unsigned *r, unsigned w, unsigned o)
     if (pgc_steady(o - 1) != w)
         return 0;
     ++bad_reads;
+    checking(0);
     note("  [the PC was ahead in the ring at %03Xh: back in step]\n", o);
     *r = w;
     pgc_set(o, w);
@@ -509,7 +546,7 @@ static int in_step(unsigned *r, unsigned w, unsigned o)
 static void pgc_errors(void)
 {
     unsigned n, e, w = pgc_ptr(P_ERR_W);
-    if (!in_step(&err_r, w, P_ERR_R))
+    if (!got || !in_step(&err_r, w, P_ERR_R))
         return;
     for (n = 0; n < 256 && err_r != w; ++n) {
         e = pgc_get(P_ERR + err_r);
@@ -536,8 +573,9 @@ static void pgc_send(void)
     int paused = 0;
     if (dead)
         return;
-    for (i = pgc_sent; i != pgc_w; i = (i + 1) & 255) {
+    for (i = pgc_sent; rechecks && i != pgc_w; i = (i + 1) & 255) {
         if (recheck[i >> 3] & (1 << (i & 7))) {
+            --rechecks;
             recheck[i >> 3] &= ~(1 << (i & 7));
             if (!paused) {
                 io_pause();
@@ -574,18 +612,27 @@ static void pgc_put(unsigned b)
         t_waited += BIOSTICKS() - t;
     }
     ring[pgc_w] = (u8)b;
-    if (pgc_put_byte(P_CMD + pgc_w, b, 0))
+    /* The usual case while checking lightly, done here for speed: one
+     * write, one read-back.  Anything else goes the long way. */
+    if (light && !doubtful(b)) {
+        POKEB(P_CMD + pgc_w, b);
+        if (PEEKB(P_CMD + pgc_w) == (u8)b) {
+            ++writes;
+            ++light_writes;
+            goto done;
+        }
+        ++bus_retries;
+        checking(0);
+    }
+    if (pgc_put_byte(P_CMD + pgc_w, b, 0)) {
         recheck[pgc_w >> 3] |= 1 << (pgc_w & 7);
+        ++rechecks;
+    }
+done:
     pgc_w = (pgc_w + 1) & 255;
     --pgc_room;
     if ((pgc_w & 63) == 0)      /* let the board start on long commands */
         pgc_send();
-}
-
-static void pgc_int(unsigned v)
-{
-    pgc_put(v & 255);
-    pgc_put(v >> 8);
 }
 
 /* Read n read-back bytes, waiting up to 'ticks'. */
@@ -602,6 +649,8 @@ static int pgc_read(u8 *buf, unsigned n, unsigned ticks)
     wait_start();
     while (n) {
         w = pgc_ptr(P_REPLY_W);
+        if (!got)
+            w = rep_r;          /* (nothing believable: no reply yet) */
         if (rep_due != ANY && ((w - rep_r) & 255) > rep_due) {
             if (in_step(&rep_r, w, P_REPLY_R))
                 ++bad_reads;
@@ -696,6 +745,7 @@ static int pgc_hello(unsigned ticks)
     pgc_r = r;
     pgc_room = 0;
     memset(recheck, 0, sizeof recheck);
+    rechecks = 0;
     rep_due = ANY;              /* (older replies may still come) */
     pgc_put('C');
     pgc_put('X');
@@ -850,9 +900,9 @@ static int pgc_open(void)
      * manual lists Matrox's 0 (PG-1280 family), 1 (PG-640), 2 (PG-640A)
      * and 4 (SM-640).  Only Matrox firmware answers FLAGRD 30; a board
      * without that flag answers only the FLAGRD 4 after it. */
-    type = pgc_ptr(P_TYPE);     /* (FFh, as a misread gives, is checked) */
-    if (pgc_get(0x3FB) == 0xA5 && pgc_get(0x3FC) == 0x5A &&
-        pgc_get(0x3FD) == 0x55 && pgc_get(0x3FE) == 0xAA)
+    type = pgc_steady(P_TYPE);
+    if (pgc_steady(0x3FB) == 0xA5 && pgc_steady(0x3FC) == 0x5A &&
+        pgc_steady(0x3FD) == 0x55 && pgc_steady(0x3FE) == 0xAA)
         type = 3;               /* IBM's self-test results are there */
     if (type != 3) {
         pgc_put(0x51);
@@ -933,19 +983,71 @@ static void pgc_lut(const u8 *pal)
 /* IMAGEW line x1 x2 data: one row, lines counted up from the bottom.
  * Hex mode packs the pixels in packets: a byte n < 80h then one colour
  * for n+1 pixels, or a byte 80h+n then n+1 colours. */
+static u8 rowcmd[7 + MAXSCR + MAXSCR / 128 + 1];        /* one IMAGEW */
+
+/* Queue rowcmd[0] to rowcmd[n-1].  The usual case (room in the ring, no
+ * pointer to hand over, a value that cannot pass for a failed read, and
+ * a write that sticks at once) is done here, for speed; anything else
+ * goes through pgc_put. */
+static void pgc_put_cmd(unsigned n)
+{
+    unsigned k, b, ok, o, quick = 0, quick_light = 0;
+    u8 r;
+    for (k = 0; k < n; ++k) {
+        b = rowcmd[k];
+        if (pgc_room != 0 && (pgc_w & 63) != 63 && !doubtful(b)) {
+            o = P_CMD + pgc_w;
+            ring[pgc_w] = (u8)b;
+            GAPS();
+            RAW_POKEB(o, b);
+            GAPS();
+            ok = (r = RAW_PEEKB(o)) == (u8)b;
+            if (ok && !light) {
+                GAPS();
+                ok = RAW_PEEKB(o) == (u8)b;
+            }
+            if (ok) {
+                pgc_w = (pgc_w + 1) & 255;
+                --pgc_room;
+                ++quick;
+                if (light)
+                    ++quick_light;
+                else if (++clean >= LIGHT_AFTER)
+                    checking(1);
+                continue;
+            }
+            ++bus_retries;
+            if (bad_n < 8) {
+                bad_at[bad_n] = (u16)o;
+                bad_want[bad_n] = (u8)b;
+                bad_got[bad_n++] = r;
+            }
+            clean = 0;
+            checking(0);
+        }
+        pgc_put(b);
+    }
+    writes += quick;
+    light_writes += quick_light;
+}
+
 static void pgc_row(unsigned y, unsigned x, const u8 *p, unsigned n)
 {
-    unsigned i = 0, j, run;
-    pgc_put(0xD9);
-    pgc_int(scr_h - 1 - y);
-    pgc_int(x);
-    pgc_int(x + n - 1);
+    unsigned i = 0, j, run, k = 7, v = scr_h - 1 - y;
+    rowcmd[0] = 0xD9;
+    rowcmd[1] = (u8)v;
+    rowcmd[2] = (u8)(v >> 8);
+    rowcmd[3] = (u8)x;
+    rowcmd[4] = (u8)(x >> 8);
+    v = x + n - 1;
+    rowcmd[5] = (u8)v;
+    rowcmd[6] = (u8)(v >> 8);
     while (i < n) {
         for (run = 1; i + run < n && run < 128 && p[i + run] == p[i]; ++run)
             ;
         if (run >= 3) {         /* a run of one colour */
-            pgc_put(run - 1);
-            pgc_put(p[i]);
+            rowcmd[k++] = (u8)(run - 1);
+            rowcmd[k++] = p[i];
             i += run;
             continue;
         }
@@ -955,10 +1057,11 @@ static void pgc_row(unsigned y, unsigned x, const u8 *p, unsigned n)
             ++j;
         while (j < n && j - i < 128 &&
                !(j + 2 < n && p[j] == p[j + 1] && p[j] == p[j + 2]));
-        pgc_put(0x80 + (j - i - 1));
+        rowcmd[k++] = (u8)(0x80 + (j - i - 1));
         while (i < j)
-            pgc_put(p[i++]);
+            rowcmd[k++] = p[i++];
     }
+    pgc_put_cmd(k);
     pgc_send();
 }
 
@@ -1343,12 +1446,16 @@ static void board_start(const u8 *pal, unsigned bg)
 }
 
 /* n pixels at x, y (y counts down from the top of the screen). */
+static u32 t_board;             /* BIOS ticks spent sending rows */
+
 static void board_row(unsigned y, unsigned x, const u8 *p, unsigned n)
 {
+    u32 t = BIOSTICKS();
     if (board == PGC)
         pgc_row(y, x, p, n);
     else
         ls_row(y, x, p, n);
+    t_board += BIOSTICKS() - t;
 }
 
 static void board_close(void)
@@ -1391,9 +1498,10 @@ static u16 xmap[MAXSCR];        /* source byte offset of each column */
 static u8 line[MAXSCR];         /* the screen row being built */
 
 /* Ordered dithering: quantize each 0-255 value to a level, plus one
- * when its remainder ('frac', 0-63) beats the 8x8 Bayer threshold of
- * the pixel's screen position. */
-static u8 lvl[256], frac[256];
+ * when its remainder (0-63) beats the 8x8 Bayer threshold d of the
+ * pixel's screen position.  lf[v] holds level * 64 + remainder, so that
+ * (lf[v] + 63 - d) >> 6 is the result: one add and one shift. */
+static u16 lf[256];
 static const u8 bayer[64] = {
      0, 32,  8, 40,  2, 34, 10, 42,  48, 16, 56, 24, 50, 18, 58, 26,
     12, 44,  4, 36, 14, 46,  6, 38,  60, 28, 52, 20, 62, 30, 54, 22,
@@ -1407,10 +1515,8 @@ static const u8 nodither[8] = { 31, 31, 31, 31, 31, 31, 31, 31 };
 static void make_levels(unsigned levels)
 {
     unsigned v, step = 255 / (levels - 1);
-    for (v = 0; v < 256; ++v) {
-        lvl[v] = (u8)(v / step);
-        frac[v] = (u8)((v % step) * 64 / step);
-    }
+    for (v = 0; v < 256; ++v)
+        lf[v] = (u16)(v / step * 64 + (v % step) * 64 / step);
 }
 
 static unsigned luma(const u8 *p)
@@ -1526,8 +1632,11 @@ static void map_row(const u8 *src, unsigned sy)
 {
     const u8 *t = opt_nodither ? nodither : bayer + ((sy & 7) << 3);
     const u8 *p;
-    unsigned x, d, v, r, g, b;
+    unsigned x, e, v, r, g, b;
+    u8 add[8];                  /* 63 - threshold, by x & 7 */
 
+    for (x = 0; x < 8; ++x)
+        add[x] = (u8)(63 - t[(out_x + x) & 7]);
     if (mode == MAP_INDEX) {
         for (x = 0; x < out_w; ++x)
             line[x] = src[xmap[x]];
@@ -1535,16 +1644,16 @@ static void map_row(const u8 *src, unsigned sy)
         for (x = 0; x < out_w; ++x) {
             p = src + xmap[x];
             v = fmt == FMT_RGB ? luma(p) : *p;
-            line[x] = (u8)(lvl[v] + (frac[v] > t[(out_x + x) & 7]));
+            line[x] = (u8)((lf[v] + add[x & 7]) >> 6);
         }
     } else {
         for (x = 0; x < out_w; ++x) {
             p = src + xmap[x];
-            d = t[(out_x + x) & 7];
-            r = lvl[p[0]] + (frac[p[0]] > d);
-            g = lvl[p[1]] + (frac[p[1]] > d);
-            b = lvl[p[2]] + (frac[p[2]] > d);
-            line[x] = (u8)(r * 36 + g * 6 + b);
+            e = add[x & 7];
+            r = (lf[p[0]] + e) >> 6;
+            g = (lf[p[1]] + e) >> 6;
+            b = (lf[p[2]] + e) >> 6;
+            line[x] = (u8)((r * 6 + g) * 6 + b);    /* r*36 + g*6 + b */
         }
     }
 }
@@ -1742,7 +1851,18 @@ static void load_bmp(void)
             continue;
         }
         d = rowbuf;
-        if (bpp <= 8) {         /* unpack, leftmost pixel in the high bits */
+        if (bpp == 8 || bpp == 24) {
+            /* Whole rows at once, far faster than byte by byte; BMP
+             * keeps blue first. */
+            if (fread(d, 1, (unsigned)used, fp) != (unsigned)used)
+                at_eof = 1;
+            if (bpp == 24)
+                for (x = 0; x < img_w; ++x, d += 3) {
+                    c = d[0];
+                    d[0] = d[2];
+                    d[2] = (u8)c;
+                }
+        } else if (bpp < 8) {   /* unpack, leftmost pixel in the high bits */
             for (x = 0, shift = 0, c = 0; x < img_w; ++x) {
                 if (shift == 0) {
                     c = get8();
@@ -1750,12 +1870,6 @@ static void load_bmp(void)
                 }
                 shift -= bpp;
                 *d++ = (u8)((c >> shift) & mask);
-            }
-        } else if (bpp == 24) {
-            for (x = 0; x < img_w; ++x, d += 3) {
-                d[2] = (u8)get8();
-                d[1] = (u8)get8();
-                d[0] = (u8)get8();
             }
         } else {
             for (x = 0; x < img_w; ++x, d += 3) {
@@ -2708,6 +2822,8 @@ int main(int argc, char **argv)
     }
     fclose(fp);
 
+    if (light && !gap_fixed)    /* the spacing for full checking */
+        gap_reads = gap_full;
     if (opt_verbose) {
         say("PGCIMG " VERSION "\n");
         if (board != NONE)
@@ -2723,14 +2839,13 @@ int main(int argc, char **argv)
             say("Picture: %s %ux%u, shown %ux%u\n",
                 img_type, img_w, img_h, out_w, out_h);
             t_sent = t_sent * 100 / 182;        /* (tenths of a second) */
+            t_board = t_board * 100 / 182;
             t_waited = t_waited * 100 / 182;
+            say("Time:    %lu.%lu s in all, %lu.%lu s of it sending rows to the board",
+                t_sent / 10, t_sent % 10, t_board / 10, t_board % 10);
             if (board == PGC)
-                say("Time:    %lu.%lu s to read and send it, %lu.%lu s of that "
-                    "waiting for the board\n", t_sent / 10, t_sent % 10,
-                    t_waited / 10, t_waited % 10);
-            else
-                say("Time:    %lu.%lu s to read and send it\n",
-                    t_sent / 10, t_sent % 10);
+                say(" (%lu.%lu s waiting for it)", t_waited / 10, t_waited % 10);
+            say("\n");
         }
     }
     if (err_count)
