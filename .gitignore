@@ -8,3 +8,5 @@ pgc_roms/
 *.u25
 *.u43
 *.u44
+# Python bytecode from the tests
+__pycache__/

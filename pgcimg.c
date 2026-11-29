@@ -42,7 +42,7 @@ typedef unsigned long u32;
 /* Major.minor.patch: the patch number goes up with every pushed code
  * change, and after 99 the minor number goes up instead (0.1.99 is
  * followed by 0.2.0). */
-#define VERSION "0.1.9"
+#define VERSION "0.1.10"
 
 #define MAXSCR 2048             /* the largest screen side handled */
 #define MAXW 16000U             /* widest picture: an RGB row fits 64 KB */
@@ -229,6 +229,7 @@ static unsigned board_err;      /* last error code the board reported */
 static unsigned first_err;      /* the first one */
 static unsigned long err_count; /* how many */
 static unsigned rows_sent;      /* screen rows sent so far */
+static u32 t_waited;            /* BIOS ticks spent waiting for room */
 static const char *err;         /* what went wrong, if anything */
 
 /* ------------------------------------------------------------------ */
@@ -263,6 +264,8 @@ static unsigned pgc_w;          /* command write pointer */
 static unsigned pgc_sent;       /* ... as last given to the board */
 static unsigned pgc_r;          /* the board's command read pointer */
 static unsigned rep_r, err_r;   /* reply and error ring read pointers */
+static unsigned rep_due;        /* replies asked for and not read yet */
+#define ANY 255                 /* (rep_due: any number, while starting) */
 static unsigned pgc_room;       /* command bytes known to be free */
 static unsigned pgc_limit;      /* ticks to wait for room or a reply */
 static int pgc_matrox;          /* takes Matrox's LUTX */
@@ -337,14 +340,37 @@ static int doubtful(unsigned v)
 static u8 ring[256];            /* the command bytes written */
 static u8 recheck[32];          /* command bytes to check again (bits) */
 
+/* Light checking: a board on which 2048 writes in a row have stuck at
+ * the first try is unlikely to lose one, so a single read-back is
+ * enough.  (The spacing stays: it keeps reads sound, and makes a failed
+ * read return the port value, not the byte just written.)  The first
+ * failure brings back full checking, until the next 2048. */
+#define LIGHT_AFTER 2048
+static int light;               /* checking lightly now */
+static unsigned clean;          /* writes in a row that stuck at once */
+static unsigned long writes, light_writes;
+
+static void checking(int on)
+{
+    light = on;
+    clean = 0;
+    note(on ? "  [%u writes in a row stuck: checking lightly]\n"
+            : "  [a write failed: full checking again]\n", LIGHT_AFTER);
+}
+
 static int pgc_put_byte(unsigned o, unsigned v, int wait_check)
 {
     u8 b;
     int i;
+    ++writes;
+    if (light)
+        ++light_writes;
     for (i = 0; i < 64; ++i) {
         POKEB(o, v);
         b = PEEKB(o);
-        if (b == (u8)v && PEEKB(o) == (u8)v) {
+        if (b == (u8)v && (light || PEEKB(o) == (u8)v)) {
+            if (i == 0 && !light && ++clean >= LIGHT_AFTER)
+                checking(1);
             if (!doubtful(v))
                 return 0;
             if (!wait_check)
@@ -354,6 +380,9 @@ static int pgc_put_byte(unsigned o, unsigned v, int wait_check)
             if (b == (u8)v)
                 return 0;
         }
+        if (light)
+            checking(0);
+        clean = 0;
         ++bus_retries;
         if (bad_n < 8) {
             bad_at[bad_n] = (u16)o;
@@ -386,17 +415,50 @@ static u8 pgc_ptr(unsigned o)
     return v;
 }
 
+/* A pointer the board is not moving now: read until it reads the same,
+ * a pause apart, twice (eight times for a doubtful value). */
+static u8 pgc_steady(unsigned o)
+{
+    u8 v = pgc_ptr(o), b;
+    int i, same = 1;
+    for (i = 0; i < 32 && same < (doubtful(v) ? 8 : 2); ++i) {
+        io_pause();
+        b = pgc_ptr(o);
+        if (b == v)
+            ++same;
+        else {
+            v = b;
+            same = 1;
+        }
+    }
+    return v;
+}
+
 /* The board's command read pointer.  It only moves forward, and never
  * past the write pointer it was given, so a value outside that range is
  * a read that failed: believing it would let new commands overwrite
  * ones the board has not run yet.  If no good value comes, the board is
- * taken to have made no progress. */
+ * taken to have made no progress, which is always safe. */
+static unsigned doubt_n;        /* polls in a row: doubtful, at the end */
+
 static unsigned pgc_cmd_r(void)
 {
     unsigned r;
     int i;
     for (i = 0; i < 32; ++i) {
         r = pgc_ptr(P_CMD_R);
+        /* A doubtful value is taken as no progress yet: a board with
+         * more to run soon moves on from it.  At the end of what was
+         * sent, it is believed once eight polls in a row agree. */
+        if (doubtful(r)) {
+            if (r != pgc_sent) {
+                doubt_n = 0;
+                return pgc_r;
+            }
+            if (++doubt_n < 8)
+                return pgc_r;
+        }
+        doubt_n = 0;
         if (((r - pgc_r) & 255) <= ((pgc_sent - pgc_r) & 255)) {
             pgc_r = r;
             return r;
@@ -421,6 +483,25 @@ static const char *err_name(unsigned e)
     return err_names[e < 12 ? e : 0];
 }
 
+/* One of our read pointers (at o; the board's write pointer is at o - 1)
+ * must never pass the board's write pointer w: to the board that is a
+ * full ring, and it stops until the PC reads.  A ring with more than 16
+ * bytes waiting is not expected, so 1 to 16 ahead of w can only come
+ * from misreads; once a second read after a pause agrees, step back. */
+static int in_step(unsigned *r, unsigned w, unsigned o)
+{
+    unsigned d = (*r - w) & 255;
+    if (d == 0 || d > 16)
+        return 1;
+    if (pgc_steady(o - 1) != w)
+        return 0;
+    ++bad_reads;
+    note("  [the PC was ahead in the ring at %03Xh: back in step]\n", o);
+    *r = w;
+    pgc_set(o, w);
+    return 0;
+}
+
 /* Read the error ring.  A board whose error ring is full stops taking
  * commands, so every wait drains it.  In hex mode the board reports
  * codes 1 to 11 only: anything else means the write pointer was misread,
@@ -428,6 +509,8 @@ static const char *err_name(unsigned e)
 static void pgc_errors(void)
 {
     unsigned n, e, w = pgc_ptr(P_ERR_W);
+    if (!in_step(&err_r, w, P_ERR_R))
+        return;
     for (n = 0; n < 256 && err_r != w; ++n) {
         e = pgc_get(P_ERR + err_r);
         if (e == 0 || e > 11) {
@@ -478,6 +561,7 @@ static void pgc_put(unsigned b)
     if (dead)
         return;
     if (pgc_room == 0) {
+        u32 t = BIOSTICKS();
         pgc_send();
         wait_start();
         while ((pgc_room = (pgc_cmd_r() - pgc_w - 1) & 255) < 16) {
@@ -487,6 +571,7 @@ static void pgc_put(unsigned b)
                 return;
             }
         }
+        t_waited += BIOSTICKS() - t;
     }
     ring[pgc_w] = (u8)b;
     if (pgc_put_byte(P_CMD + pgc_w, b, 0))
@@ -504,17 +589,41 @@ static void pgc_int(unsigned v)
 }
 
 /* Read n read-back bytes, waiting up to 'ticks'. */
+/* A board write pointer that claims more replies than were asked for
+ * is a misread, and is taken as no reply yet. */
 static int pgc_read(u8 *buf, unsigned n, unsigned ticks)
 {
+    unsigned w, last = 256, same = 0;
     if (dead)
         return 0;
+    if (rep_due != ANY)
+        rep_due += n;
     pgc_send();
     wait_start();
     while (n) {
-        if (rep_r != pgc_ptr(P_REPLY_W)) {
+        w = pgc_ptr(P_REPLY_W);
+        if (rep_due != ANY && ((w - rep_r) & 255) > rep_due) {
+            if (in_step(&rep_r, w, P_REPLY_R))
+                ++bad_reads;
+            /* The same value again and again is no misread: our read
+             * pointer is wrong.  The newest replies are the ones asked
+             * for. */
+            same = w == last ? same + 1 : 0;
+            last = w;
+            if (same >= 8) {
+                note("  [reply pointers out of step: taking the newest]\n");
+                rep_r = (w - rep_due) & 255;
+                pgc_set(P_REPLY_R, rep_r);
+                same = 0;
+            }
+            w = rep_r;
+        }
+        if (w != rep_r) {
             *buf++ = pgc_get(P_REPLY + rep_r);
             rep_r = (rep_r + 1) & 255;
             pgc_set(P_REPLY_R, rep_r);
+            if (rep_due != ANY && rep_due)
+                --rep_due;
             --n;
         } else {
             pgc_errors();
@@ -558,9 +667,10 @@ static void note_bytes(const char *what, unsigned o, unsigned n)
  * whose reply ring is full waits, mid-command, for the host to read. */
 static void pgc_discard(void)
 {
-    rep_r = pgc_ptr(P_REPLY_W);
+    rep_r = pgc_steady(P_REPLY_W);
     pgc_set(P_REPLY_R, rep_r);
-    err_r = pgc_ptr(P_ERR_W);
+    rep_due = 0;
+    err_r = pgc_steady(P_ERR_W);
     pgc_set(P_ERR_R, err_r);
 }
 
@@ -577,8 +687,8 @@ static int pgc_hello(unsigned ticks)
      * were read right. */
     wait_start();
     do {
-        w = pgc_ptr(P_CMD_W);
-        r = pgc_ptr(P_CMD_R);
+        w = pgc_steady(P_CMD_W);
+        r = pgc_steady(P_CMD_R);
     } while (w != r && !wait_over(SECONDS(1)));
     if (w != r)
         note("  command pointers %02X and %02X do not agree\n", w, r);
@@ -586,6 +696,7 @@ static int pgc_hello(unsigned ticks)
     pgc_r = r;
     pgc_room = 0;
     memset(recheck, 0, sizeof recheck);
+    rep_due = ANY;              /* (older replies may still come) */
     pgc_put('C');
     pgc_put('X');
     pgc_put(' ');
@@ -606,6 +717,7 @@ static int pgc_hello(unsigned ticks)
         pgc_put(4);
         if (pgc_read(&b, 1, ticks) && b == 0xA5) {
             note("  answered in hex mode after %u ticks\n", tick_count);
+            rep_due = 0;        /* every reply is in */
             return 1;
         }
         note("  out of step: read %02X instead of A5\n", b);
@@ -738,7 +850,10 @@ static int pgc_open(void)
      * manual lists Matrox's 0 (PG-1280 family), 1 (PG-640), 2 (PG-640A)
      * and 4 (SM-640).  Only Matrox firmware answers FLAGRD 30; a board
      * without that flag answers only the FLAGRD 4 after it. */
-    type = pgc_get(P_TYPE);
+    type = pgc_ptr(P_TYPE);     /* (FFh, as a misread gives, is checked) */
+    if (pgc_get(0x3FB) == 0xA5 && pgc_get(0x3FC) == 0x5A &&
+        pgc_get(0x3FD) == 0x55 && pgc_get(0x3FE) == 0xAA)
+        type = 3;               /* IBM's self-test results are there */
     if (type != 3) {
         pgc_put(0x51);
         pgc_put(30);
@@ -2598,15 +2713,24 @@ int main(int argc, char **argv)
         if (board != NONE)
             say("Board:   %s at %04X:0000, %ux%u, %d-bit LUT\n",
                 board_name, board_seg, scr_w, scr_h, dac8 ? 8 : 4);
-        if (board == PGC)
+        if (board == PGC) {
             say("Bus:     %lu bus retries, %lu bad pointer reads, spacing %u port reads\n",
                 bus_retries, bad_reads, gap_reads);
+            say("Checks:  %lu%% of %lu writes checked lightly (one read-back)\n",
+                writes ? light_writes * 100 / writes : 0, writes);
+        }
         if (shown) {
             say("Picture: %s %ux%u, shown %ux%u\n",
                 img_type, img_w, img_h, out_w, out_h);
             t_sent = t_sent * 100 / 182;        /* (tenths of a second) */
-            say("Time:    %lu.%lu s to read and send it\n",
-                t_sent / 10, t_sent % 10);
+            t_waited = t_waited * 100 / 182;
+            if (board == PGC)
+                say("Time:    %lu.%lu s to read and send it, %lu.%lu s of that "
+                    "waiting for the board\n", t_sent / 10, t_sent % 10,
+                    t_waited / 10, t_waited % 10);
+            else
+                say("Time:    %lu.%lu s to read and send it\n",
+                    t_sent / 10, t_sent % 10);
         }
     }
     if (err_count)

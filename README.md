@@ -21,8 +21,8 @@ also be written `/c`, `/g` and so on.
 
 ## Download
 
-[downloads/pgcimg-0.1.9.zip](downloads/pgcimg-0.1.9.zip) holds `pgcimg.exe`
-0.1.9, built with OpenWatcom as described under [Building](#building), and
+[downloads/pgcimg-0.1.10.zip](downloads/pgcimg-0.1.10.zip) holds `pgcimg.exe`
+0.1.10, built with OpenWatcom as described under [Building](#building), and
 the license. Unzip it on the DOS machine (PKUNZIP 2.04g or later, or any
 unzip) and run `pgcimg`.
 
@@ -77,10 +77,14 @@ PGC (see Credits).
 - Some accesses fail on a fast PC at any spacing. On one 386 with an IBM
   PGC, about 1 write in 12 still failed at 64 port reads. More spacing
   would then only slow every access down, and that 386 was fastest at 2.
-  PGCIMG checks every access to the IBM PGC so that the failures do not
-  matter:
+  PGCIMG checks every access to a PGC so that the failures do not matter:
   - Every byte written must read back correctly twice, or it is written
     again, and every byte read must read the same three times in a row.
+  - Once 2,048 writes in a row have stuck at the first try, one read-back
+    is enough, which saves a third of the accesses ("light checking"). The
+    first write that fails brings back full checking until the next 2,048.
+    A board that never fails, such as a Matrox board or an IBM PGC in an
+    XT, then runs lightly checked almost all the time.
   - A read that fails returns what is left on the PC's data bus: FFh, or the
     value of the port 61h read just before it. A byte with one of those
     values may therefore not have come from the board, so it is checked
@@ -89,16 +93,28 @@ PGC (see Credits).
   - PGCIMG keeps its own copy of every pointer it owns, and checks the ones
     the board owns. The board's command read pointer only moves forward,
     and never past what it was given. Believing a misread one would let new
-    commands overwrite ones the board has not run yet.
+    commands overwrite ones the board has not run yet, so a doubtful value
+    counts as no progress. The board's reply pointer may not claim more
+    replies than were asked for. A pointer read when the board is not
+    moving it must read the same, a pause apart, twice (eight times for a
+    doubtful value).
+  - If a misread ever puts one of PGCIMG's read pointers just ahead of the
+    board's write pointer, PGCIMG steps it back. The board would otherwise
+    take its ring for full and wait for ever.
   - An error code outside 1 to 11 is a misread too, and is not counted.
+  - The board type counts as IBM's whenever IBM's self-test results
+    (A5 5A 55 AA at 3FBh) are there, so that a misread type does not send
+    IBM's firmware commands meant for Matrox boards.
   - The IBM PGC's screen size is fixed at 640 × 480. Other boards are asked
     twice, since a wrong size would put the whole picture off the screen.
 - `-v` reports the writes that had to be repeated ("bus retries"), the
-  pointers misread, the final spacing, and the time taken to read and send
-  the picture. `-d` also shows each rise, the first few failed writes with
-  what came back, and the first errors the board reports. To find the
-  fastest spacing for a PC, try a few `PGCWAIT` values and compare the
-  times. If retries are many at every spacing, the bus timing is the
+  pointers misread, the final spacing, the share of writes checked lightly,
+  and the time taken to read and send the picture, with how much of it was
+  spent waiting for the board. Little waiting means PGCIMG, not the board,
+  sets the pace. `-d` also shows each rise of the spacing, each change of
+  checking, the first few failed writes with what came back, and the first
+  errors the board reports. To find the fastest spacing for a PC, try a
+  few `PGCWAIT` values and compare the times. If retries are many at every spacing, the bus timing is the
   cause. Lowering the ISA bus clock to about 8 MHz, adding wait states for
   8-bit memory cycles, or turning off "fast" bus options in the BIOS setup
   may then help.
@@ -335,7 +351,7 @@ The ROMs are IBM copyright and are not included: `6137323.u44` (CRC32
 - **The PGC's 8088** runs the 1984 firmware and shares its 2 KB RAM with the
   PC at C6000h.
 
-The tests run `pgcimg.exe` on it 17 times. Each run must also hand the board
+The tests run `pgcimg.exe` on it 19 times. Each run must also hand the board
 exactly the command bytes PGCIMG meant, without writing over any it has not
 run yet (the tool checks both), and the board must report no errors:
 
@@ -352,14 +368,18 @@ run yet (the tool checks both), and the board must report no errors:
   less than 3 or 40 µs apart are cut short. The spacing must rise from 2 to
   3, or to 47, and the screen must still be exact.
 - **A fifth of all accesses failing at random (`--fail 20`):** the screen
-  must still be exact, and the spacing must stay at 2.
+  must still be exact, the spacing must stay at 2, and no write may be
+  checked lightly.
+- **No failures:** light checking must start.
+- **Failures that start later (`--fail-from`):** full checking must come
+  back, and the screen must still be exact.
 - **`PGCWAIT=8` (`--env`):** the spacing must stay at 8.
 - **Output sent to a file (`--log`):** the `-d` messages must reach both the
   file and the screen.
 - **Unreliable accesses (`--flaky 50`):** every 50th access is cut short
   anyway. The checked accesses must still give the exact screen.
-- **Bursts of failures (`--flaky`, `--burst`, `--rubbish`):** runs of 4, 12
-  and 8 accesses in a row are cut short. The failed reads return the last
+- **Bursts of failures (`--flaky`, `--burst`, `--rubbish`):** runs of 4, 16
+  and 32 accesses in a row are cut short. The failed reads return the last
   value on the bus, FFh, or a random byte. The screen must still be exact.
 - **A board left in the middle of a command (`--stuck`):** it must recover.
 - **A board with a full reply buffer (`--wedged`):** it must recover.
@@ -376,13 +396,18 @@ python3 tests/ibmpgc.py --roms pgc_roms --emu --out screen.ppm pgcimg.exe -d pic
 
 The OpenWatcom build of `pgcimg.c` compiles without warnings.
 
-On real hardware, PGCIMG has so far been tried on a 386 with an IBM PGC. Some
-accesses fail there at any spacing, which is why every access is checked;
-with the checks, it shows pictures correctly, fastest at a spacing of 2.
+On real hardware, PGCIMG has so far been tried on a 386:
+
+- **IBM PGC:** some accesses fail at any spacing, which is why every access
+  is checked. With the checks, pictures show correctly, fastest at a
+  spacing of 2.
+- **Matrox PG-641 (LIB Shell):** pictures show correctly, and quickly.
+
 Still to be confirmed:
 
-- the Matrox boards, and Matrox's `LUTX` colours;
-- `LSWRRST` on the PG Series 1;
+- the PG-640A and the other PGC-compatible Matrox boards, and Matrox's
+  `LUTX` colours;
+- the PG2-1281 and the other LIB Shell boards;
 - an XT, where the spacing should never need to rise;
 - the best spacing on other fast PCs.
 
