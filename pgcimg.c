@@ -42,7 +42,7 @@ typedef unsigned long u32;
 /* Major.minor.patch: the patch number goes up with every pushed code
  * change, and after 99 the minor number goes up instead (0.1.99 is
  * followed by 0.2.0). */
-#define VERSION "0.1.15"
+#define VERSION "0.1.16"
 
 #define MAXSCR 2048             /* the largest screen side handled */
 #define MAXW 16000U             /* widest picture: an RGB row fits 64 KB */
@@ -71,7 +71,7 @@ typedef unsigned long u32;
 static unsigned gap_reads = 2;  /* port reads before each board access */
 static unsigned gap_first = 2;  /* the number it started at */
 static int gap_fixed;           /* set by PGCWAIT: it stays as it is */
-#define GAP_MAX 64              /* the most it is raised to */
+#define GAP_MAX 16              /* the most it is raised to */
 static u8 last61;               /* the value last read from port 61h */
 
 #ifndef PEEKB                   /* (a host test harness may supply these) */
@@ -295,9 +295,13 @@ static unsigned long read_changes;     /* reads that differed (the board
 static unsigned bad_n;          /* -d: the first failed writes */
 static u16 bad_at[8];
 static u8 bad_want[8], bad_got[8];
+static unsigned long writes;    /* command bytes written */
+static unsigned long gap_since; /* writes when the spacing last changed */
+static unsigned long gap_after = 256;   /* writes before it goes back */
+static int gap_back;            /* it went back to the start value */
 
 /* Accesses keep failing: more spacing, by a quarter, up to GAP_MAX port
- * reads (not when PGCWAIT chose it).  Failures now and then are normal
+ * reads, 16 to 60 us (not when PGCWAIT chose it); see also steadier.  Failures now and then are normal
  * on a fast PC, at any spacing (on one 386 with an IBM PGC, about 1
  * write in 12 even at 64 port reads), and are simply repeated: more
  * spacing would only slow every access down, and that 386 is fastest at
@@ -308,6 +312,10 @@ static void slower(unsigned o)
 {
     if (gap_fixed || gap_reads >= GAP_MAX)
         return;
+    if (gap_back && gap_after < 0x100000L)
+        gap_after *= 2;         /* going back was wrong: wait longer */
+    gap_back = 0;
+    gap_since = writes;
     gap_reads += gap_reads / 4 + 1;
     if (gap_reads > GAP_MAX)
         gap_reads = GAP_MAX;
@@ -363,7 +371,7 @@ static int recheck_pause;       /* one of them is doubtful: pause first */
 static int light;               /* checking lightly now */
 static unsigned clean;          /* writes in a row that stuck at once */
 static unsigned gap_full;       /* the spacing for full checking */
-static unsigned long writes, light_writes, unread_writes;
+static unsigned long light_writes, unread_writes;
 
 /* Trusted: after a further 16384 lightly checked writes with no failure,
  * picture bytes (the pixels inside IMAGEW packets, which the board
@@ -393,12 +401,35 @@ static void checking(int on)
             : "  [an access failed: full checking again]\n", LIGHT_AFTER);
 }
 
+/* After a rise and gap_after writes with no other, the spacing goes back
+ * to where it started: a busy moment of the board that caused the rise
+ * has passed, and the rest of the picture is not slowed.  If accesses
+ * then fail again at once, the PC really needs the spacing, and it waits
+ * twice as long before trying again.  (While checking lightly, it is the
+ * spacing for full checking that goes back.) */
+static void steadier(void)
+{
+    unsigned *g = light ? &gap_full : &gap_reads;
+    if (gap_fixed || writes - gap_since < gap_after)
+        return;
+    if (gap_back) {             /* the start value held: all is well */
+        gap_back = 0;
+        gap_after = 256;
+    }
+    if (*g > gap_first) {
+        *g = gap_first;
+        gap_since = writes;
+        gap_back = 1;
+        note("  [spacing back to %u]\n", *g);
+    }
+}
+
 static int after_failure;       /* the fast path's write just failed */
 
 static int pgc_put_byte(unsigned o, unsigned v, int wait_check)
 {
     u8 b;
-    int i, failed = after_failure;
+    int i, k, failed = after_failure;
     after_failure = 0;
     ++writes;
     if (light)
@@ -432,6 +463,9 @@ static int pgc_put_byte(unsigned o, unsigned v, int wait_check)
         }
         if (i >= 11 && (i - 11) % 4 == 0)
             slower(o);
+        /* The board may be busy: leave it longer each time. */
+        for (k = i < 5 ? 0 : i - 4 < 16 ? i - 4 : 16; k != 0; --k)
+            io_pause();
     }
     return 0;
 }
@@ -1139,6 +1173,7 @@ static void pgc_put_cmd(unsigned n)
     writes += quick + unread;
     light_writes += quick_light;
     unread_writes += unread;
+    steadier();
 }
 
 static void pgc_row(unsigned y, unsigned x, const u8 *p, unsigned n)

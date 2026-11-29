@@ -21,8 +21,8 @@ also be written `/c`, `/g` and so on.
 
 ## Download
 
-[downloads/pgcimg-0.1.15.zip](downloads/pgcimg-0.1.15.zip) holds `pgcimg.exe`
-0.1.15, built with OpenWatcom as described under [Building](#building), and
+[downloads/pgcimg-0.1.16.zip](downloads/pgcimg-0.1.16.zip) holds `pgcimg.exe`
+0.1.16, built with OpenWatcom as described under [Building](#building), and
 the license. Unzip it on the DOS machine (PKUNZIP 2.04g or later, or any
 unzip) and run `pgcimg`.
 
@@ -68,12 +68,18 @@ PGC (see Credits).
   can therefore be ended at once without reaching the board's RAM: the write
   is lost, or the read returns rubbish. An XT never makes two accesses that
   close together, but a 386 does. PGCIMG therefore makes ISA I/O cycles (reads
-  of port 61h) before every access to the board: two of them, the fastest on
-  a 386 with an IBM PGC, where a port read takes 3.6 µs. The environment variable `PGCWAIT` (1 to
-  1000, for example `set PGCWAIT=16`) sets another number, which then stays as
-  it is. Without it, the spacing rises by a quarter, up to 64, if one access
-  fails twelve times in a row, and again every four failures after that. That
-  only happens where accesses are plainly too close.
+  of port 61h) before every access to the board: two of them, the fastest on a
+  386 with an IBM PGC, where a port read takes 3.6 µs. The environment
+  variable `PGCWAIT` (1 to 1000, for example `set PGCWAIT=16`) sets another
+  number, which then stays as it is. Without it, the spacing rises by a
+  quarter, up to 16, if one access fails twelve times in a row, and again
+  every four failures after that; between tries, PGCIMG pauses longer each
+  time, so that a moment when the board is busy can pass. After 256 writes
+  with no further rise, the spacing goes back to 2. If accesses then fail
+  again at once, the PC really needs more, and PGCIMG waits twice as long
+  before going back again. (Up to 0.1.15 the spacing never went back, so on a
+  386 with an IBM PGC it crept up during a picture and slowed it more and
+  more; `PGCWAIT=2` cured that.)
 - Some accesses fail on a fast PC at any spacing. On one 386 with an IBM
   PGC, about 1 write in 12 still failed at 64 port reads. Spacing beyond
   the best then only slows every access down. PGCIMG checks every access to
@@ -369,7 +375,7 @@ The ROMs are IBM copyright and are not included: `6137323.u44` (CRC32
 - **The PGC's 8088** runs the 1984 firmware and shares its 2 KB RAM with the
   PC at C6000h.
 
-The tests run `pgcimg.exe` on it 20 times. Each run must also hand the board
+The tests run `pgcimg.exe` on it 21 times. Each run must also hand the board
 exactly the command bytes PGCIMG meant, without writing over any it has not
 run yet (the tool checks both), and the board must report no errors:
 
@@ -382,9 +388,11 @@ run yet (the tool checks both), and the board must report no errors:
   left it, must also succeed.
 - **An XT-class PC (`--mips 0.4`):** the spacing must stay at 2, with no
   retries.
-- **PCs that need more spacing (`--race 3000`, `--race 40000`):** accesses
-  less than 3 or 40 µs apart are cut short. The spacing must rise from 2 to
-  3, or to 47, and the screen must still be exact.
+- **PCs that need more spacing (`--race 3000`, `--race 12000`):** accesses
+  less than 3 or 12 µs apart are cut short. The spacing must rise from 2 to
+  3, or to 14, and the screen must still be exact.
+- **A busy board (`--flaky 3000 --burst 40`):** every so often, 40 accesses
+  in a row fail. The spacing must go back to 2 after each rise.
 - **A fifth of all accesses failing at random (`--fail 20`):** the screen
   must still be exact, the spacing must stay at 2, and no write may be
   checked lightly.
