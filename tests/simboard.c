@@ -20,6 +20,10 @@
  *   SIMSTUCK=1   a PGC left inside an unfinished IMAGEW by another program
  *   SIMNOWRITE=1 a communication area that does not keep what is written
  *                (as with BIOS shadowing): reads return the start-up copy
+ *   SIMFLAKY=n   every nth byte access to a PGC fails: the write is lost,
+ *                the read returns FFh (an access cut short on a fast PC)
+ *   SIMDIE=n     a PGC that stops taking commands after n bytes (stuck in
+ *                a command), until a cold restart
  *
  * The boards check what the program sends: command formats, ring and FIFO
  * overflows, values out of range, the board left in hex mode, the display
@@ -42,6 +46,8 @@ static unsigned char *fb;               /* the screen, one byte a pixel */
 static unsigned char lut[256][3], saved[256][3];
 static int hexmode, display = 1, drawn, snapped, slow = 1, color = 255;
 static int warm_ok = 1, nowrite;
+static unsigned flaky, accesses;
+static unsigned long die, taken;
 static unsigned char cmd[8192];         /* the PGC command being received */
 static unsigned clen;
 static long polls_no_pause, max_polls_no_pause, ticks_calls;
@@ -61,6 +67,8 @@ static void init(void)
     if ((s = getenv("SIMSLOW"))) slow = atoi(s);
     if ((s = getenv("SIMWARM"))) warm_ok = atoi(s);
     if ((s = getenv("SIMNOWRITE"))) nowrite = atoi(s);
+    if ((s = getenv("SIMFLAKY"))) flaky = atoi(s);
+    if ((s = getenv("SIMDIE"))) die = atol(s);
     out = getenv("SIMOUT");
     if (kind == PG1280 || kind == LS || kind == LS4) { W = 1280; H = 1024; }
     fb = calloc(W, H);
@@ -207,8 +215,10 @@ static void pgc_pump(unsigned budget)
         for (i = 0; i < 6; ++i) mem[0x300 + i] = 0;
         mem[0x306] = mem[0x307] = 0;
         clen = 0; hexmode = 0; display = 1; color = 255;
+        die = 0;
     }
-    while (budget-- && mem[0x301] != mem[0x300]) {
+    while (budget-- && mem[0x301] != mem[0x300] && !(die && taken >= die)) {
+        ++taken;
         if (clen >= sizeof cmd) { problem("command too long"); clen = 0; }
         cmd[clen++] = mem[mem[0x301]];
         mem[0x301] = (mem[0x301] + 1) & 255;
@@ -312,6 +322,7 @@ unsigned sim_rd8(unsigned o)
         return mem[o];
     }
     if (o >= 0x300 && o <= 0x305 && ++polls_no_pause > max_polls_no_pause) max_polls_no_pause = polls_no_pause;
+    if (flaky && ++accesses % flaky == 0) return 0xFF;
     return mem[o];
 }
 
@@ -319,6 +330,7 @@ void sim_wr8(unsigned o, unsigned v)
 {
     if (!here()) return;
     if (v > 255) problem("byte write > 255");
+    if (flaky && kind != LS && kind != LS4 && ++accesses % flaky == 0) return;
     if (!nowrite) mem[o] = v;
 }
 

@@ -41,7 +41,7 @@ typedef unsigned long u32;
 /* Major.minor.patch: the patch number goes up with every pushed code
  * change, and after 99 the minor number goes up instead (0.1.99 is
  * followed by 0.2.0). */
-#define VERSION "0.1.4"
+#define VERSION "0.1.5"
 
 #define MAXSCR 2048             /* the largest screen side handled */
 #define MAXW 16000U             /* widest picture: an RGB row fits 64 KB */
@@ -190,17 +190,50 @@ static unsigned pgc_room;       /* command bytes known to be free */
 static unsigned pgc_limit;      /* ticks to wait for room or a reply */
 static int pgc_matrox;          /* takes Matrox's LUTX */
 static u8 pgc_erren;            /* error enable flag found at startup */
+static int pgc_showing;         /* DISPLA 0 sent: the board's picture is on */
+static int pgc_reset;           /* restarted after losing contact */
 static u8 pgc_display;          /* display shown at startup (DISPLA) */
+
+/* Board accesses that check themselves, against accesses cut short (see
+ * GAP above): a byte written is read back, and written again if it did
+ * not stick; a byte read is read again until two reads agree.  The
+ * repeats are counted, and reported by -d and -v. */
+static unsigned long bus_retries;
+
+static u8 pgc_get(unsigned o)
+{
+    u8 a = PEEKB(o), b;
+    int i;
+    for (i = 0; i < 8; ++i) {
+        b = PEEKB(o);
+        if (a == b)
+            return a;
+        a = b;
+        ++bus_retries;
+    }
+    return a;
+}
+
+static void pgc_set(unsigned o, unsigned v)
+{
+    int i;
+    for (i = 0; i < 4; ++i) {
+        POKEB(o, v);
+        if (PEEKB(o) == (u8)v)
+            return;
+        ++bus_retries;
+    }
+}
 
 /* Read the error ring.  A board whose error ring is full stops taking
  * commands, so every wait drains it. */
 static void pgc_errors(void)
 {
-    unsigned r = PEEKB(P_ERR_R), n;
-    for (n = 0; n < 256 && r != PEEKB(P_ERR_W); ++n) {
-        board_err = PEEKB(P_ERR + r);
+    unsigned r = pgc_get(P_ERR_R), n;
+    for (n = 0; n < 256 && r != pgc_get(P_ERR_W); ++n) {
+        board_err = pgc_get(P_ERR + r);
         r = (r + 1) & 255;
-        POKEB(P_ERR_R, r);
+        pgc_set(P_ERR_R, r);
     }
 }
 
@@ -208,7 +241,7 @@ static void pgc_errors(void)
 static void pgc_send(void)
 {
     if (!dead)
-        POKEB(P_CMD_W, pgc_w);
+        pgc_set(P_CMD_W, pgc_w);
 }
 
 /* Queue one command byte.  The read pointer is only polled when the
@@ -221,7 +254,7 @@ static void pgc_put(unsigned b)
     if (pgc_room == 0) {
         pgc_send();
         wait_start();
-        while ((pgc_room = (PEEKB(P_CMD_R) - pgc_w - 1) & 255) < 16) {
+        while ((pgc_room = (pgc_get(P_CMD_R) - pgc_w - 1) & 255) < 16) {
             pgc_errors();
             if (wait_over(pgc_limit)) {
                 dead = 1;
@@ -229,7 +262,7 @@ static void pgc_put(unsigned b)
             }
         }
     }
-    POKEB(P_CMD + pgc_w, b);
+    pgc_set(P_CMD + pgc_w, b);
     pgc_w = (pgc_w + 1) & 255;
     --pgc_room;
     if ((pgc_w & 63) == 0)      /* let the board start on long commands */
@@ -251,10 +284,10 @@ static int pgc_read(u8 *buf, unsigned n, unsigned ticks)
     pgc_send();
     wait_start();
     while (n) {
-        r = PEEKB(P_REPLY_R);
-        if (r != PEEKB(P_REPLY_W)) {
-            *buf++ = PEEKB(P_REPLY + r);
-            POKEB(P_REPLY_R, (r + 1) & 255);
+        r = pgc_get(P_REPLY_R);
+        if (r != pgc_get(P_REPLY_W)) {
+            *buf++ = pgc_get(P_REPLY + r);
+            pgc_set(P_REPLY_R, (r + 1) & 255);
             --n;
         } else {
             pgc_errors();
@@ -277,7 +310,7 @@ static int pgc_flagrd(unsigned flag, u8 *buf, unsigned n, unsigned ticks)
 static int pgc_flag_clears(unsigned offset, unsigned ticks)
 {
     wait_start();
-    while (PEEKB(offset) != 0)
+    while (pgc_get(offset) != 0)
         if (wait_over(ticks))
             return 0;
     return 1;
@@ -298,11 +331,8 @@ static void note_bytes(const char *what, unsigned o, unsigned n)
  * whose reply ring is full waits, mid-command, for the host to read. */
 static void pgc_discard(void)
 {
-    u8 w;                       /* (a read, then a write after its gap) */
-    w = PEEKB(P_REPLY_W);
-    POKEB(P_REPLY_R, w);
-    w = PEEKB(P_ERR_W);
-    POKEB(P_ERR_R, w);
+    pgc_set(P_REPLY_R, pgc_get(P_REPLY_W));
+    pgc_set(P_ERR_R, pgc_get(P_ERR_W));
 }
 
 /* "CX " selects hex mode from either mode.  Then COLOR 5Ah and FLAGRD 4
@@ -313,7 +343,7 @@ static int pgc_hello(unsigned ticks)
     u8 b;
     unsigned n;
     dead = 0;
-    pgc_w = PEEKB(P_CMD_W);
+    pgc_w = pgc_get(P_CMD_W);
     pgc_room = 0;
     pgc_put('C');
     pgc_put('X');
@@ -348,7 +378,7 @@ static int pgc_hello(unsigned ticks)
  * value back if it does not. */
 static int pgc_restart(unsigned flag, unsigned ticks)
 {
-    u8 old = PEEKB(flag);
+    u8 old = pgc_get(flag);
     int done;
     POKEB(flag, 1);
     done = pgc_flag_clears(flag, ticks);
@@ -356,7 +386,7 @@ static int pgc_restart(unsigned flag, unsigned ticks)
               : "  no %s restart after %u ticks\n",
          flag == P_COLD ? "cold" : "warm", tick_count);
     if (!done)
-        POKEB(flag, old);
+        pgc_set(flag, old);
     return done;
 }
 
@@ -379,14 +409,14 @@ static int pgc_try(unsigned seg)
     note_bytes("3F8-3FF", P_TYPE, 8);
     /* Shared memory must keep what is written to the error enable flag,
      * which the board itself only reads. */
-    erren = PEEKB(P_ERREN);
-    POKEB(P_ERREN, 0);
-    r0 = PEEKB(P_ERREN);
-    POKEB(P_ERREN, 1);
-    r1 = PEEKB(P_ERREN);
+    erren = pgc_get(P_ERREN);
+    pgc_set(P_ERREN, 0);
+    r0 = pgc_get(P_ERREN);
+    pgc_set(P_ERREN, 1);
+    r1 = pgc_get(P_ERREN);
     if (r0 != 0 || r1 != 1) {
         note("  wrote 00 and 01 at 308h, read back %02X and %02X\n", r0, r1);
-        if (PEEKB(P_TYPE) != 0xFF || erren != 0xFF)
+        if (pgc_get(P_TYPE) != 0xFF || erren != 0xFF)
             pgc_nowrite = seg;  /* something there, but not shared RAM */
         goto give_up;
     }
@@ -394,7 +424,7 @@ static int pgc_try(unsigned seg)
     pgc_discard();
     /* A cold restart (power-up, or another program) runs the self-tests
      * first; the board clears the flag when it is ready. */
-    if (PEEKB(P_COLD) == 1) {
+    if (pgc_get(P_COLD) == 1) {
         note("  cold restart flag set: waiting for the board\n");
         if (!pgc_flag_clears(P_COLD, SECONDS(15))) {
             note("  the flag stayed set\n");
@@ -420,7 +450,7 @@ static int pgc_try(unsigned seg)
             goto found;
     }
 give_up:
-    POKEB(P_ERREN, erren);
+    pgc_set(P_ERREN, erren);
     dead = 0;
     probing = 0;
     return 0;
@@ -447,7 +477,7 @@ static int pgc_open(void)
      * manual lists Matrox's 0 (PG-1280 family), 1 (PG-640), 2 (PG-640A)
      * and 4 (SM-640).  Only Matrox firmware answers FLAGRD 30; a board
      * without that flag answers only the FLAGRD 4 after it. */
-    type = PEEKB(P_TYPE);
+    type = pgc_get(P_TYPE);
     if (type != 3) {
         pgc_put(0x51);
         pgc_put(30);
@@ -567,10 +597,17 @@ static void pgc_close(void)
         pgc_put(' ');
         pgc_send();
         wait_start();
-        while (!dead && PEEKB(P_CMD_R) != pgc_w && !wait_over(SECONDS(2)))
+        while (!dead && pgc_get(P_CMD_R) != pgc_w && !wait_over(SECONDS(2)))
             pgc_errors();
     }
-    POKEB(P_ERREN, pgc_erren);
+    if (dead && pgc_showing) {
+        /* Contact was lost with the board's picture on show, so the PC's
+         * text cannot be seen.  A cold restart makes the board start
+         * afresh, as at power-up, back on the emulator display. */
+        POKEB(P_COLD, 1);
+        pgc_reset = pgc_flag_clears(P_COLD, SECONDS(10));
+    }
+    pgc_set(P_ERREN, pgc_erren);
 }
 
 /* ------------------------------------------------------------------ */
@@ -908,6 +945,7 @@ static void board_start(const u8 *pal, unsigned bg)
         pgc_put(0xD0);          /* DISPLA 0: show the PGC's picture */
         pgc_put(0);
         pgc_send();
+        pgc_showing = 1;
     } else {
         ls_lut(pal);
         ls_start(bg);
@@ -2284,8 +2322,8 @@ int main(int argc, char **argv)
     if (opt_verbose) {
         puts("PGCIMG " VERSION);
         if (board != NONE)
-            printf("Board:   %s at %04X:0000, %ux%u, %d-bit LUT\n",
-                   board_name, board_seg, scr_w, scr_h, dac8 ? 8 : 4);
+            printf("Board:   %s at %04X:0000, %ux%u, %d-bit LUT, %lu bus retries\n",
+                   board_name, board_seg, scr_w, scr_h, dac8 ? 8 : 4, bus_retries);
         if (shown)
             printf("Picture: %s %ux%u, shown %ux%u\n",
                    img_type, img_w, img_h, out_w, out_h);
@@ -2294,6 +2332,10 @@ int main(int argc, char **argv)
         printf("pgcimg: the board reported error %u\n", board_err);
     if (err == NULL && dead)
         err = "the board stopped answering";
+    if (pgc_reset)
+        puts("pgcimg: the board was restarted to bring back the text display");
+    if (opt_debug)
+        printf("%lu bus retries (accesses repeated because they failed)\n", bus_retries);
     if (err == NULL && board == NONE)
         err = "no board found";
     if (err != NULL) {

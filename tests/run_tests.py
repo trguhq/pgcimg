@@ -151,12 +151,12 @@ def expected(kind, w, h, fmt, rows, pal=None, crop=False, gray=False, nodither=F
     return screen
 
 
-def run(kind, path, *opts):
+def run(kind, path, *opts, extra=None):
     """Show a picture on a simulated board: exit status, messages, screen."""
     out = os.path.join(T, "out.ppm")
     if os.path.exists(out):
         os.remove(out)
-    env = dict(os.environ, SIM=kind, SIMOUT=out)
+    env = dict(os.environ, SIM=kind, SIMOUT=out, **(extra or {}))
     p = subprocess.run([EXE] + list(opts) + [path], env=env, capture_output=True, text=True)
     shot = pixels(Image.open(out).convert("RGB")) if os.path.exists(out) else None
     return p.returncode, p.stdout + p.stderr, shot
@@ -180,9 +180,9 @@ def report(ok, name, kind, note, msg=""):
         print(msg)
 
 
-def check(name, kind, path, exp, *opts, tol=0.0, maxdiff=None):
+def check(name, kind, path, exp, *opts, tol=0.0, maxdiff=None, extra=None):
     """The screen must match exp, but for a fraction tol of the pixels."""
-    rc, msg, shot = run(kind, path, *opts)
+    rc, msg, shot = run(kind, path, *opts, extra=extra)
     ok = rc == 0 and "problems 0" in msg and shot is not None
     note = ""
     if ok:
@@ -293,6 +293,7 @@ def simulated_boards():
         check("BMP 24-bit 1000x700", k, p, expected(k, 1000, 700, "rgb", pixels(big)))
     check("BMP 24-bit crop", "matrox", p, expected("matrox", 1000, 700, "rgb", pixels(big), crop=True), "-c")
     check("BMP 24-bit gray nodither", "ibm", p, expected("ibm", 1000, 700, "rgb", pixels(big), gray=True, nodither=True), "-g", "-n")
+    check("BMP 24-bit, every 7th access fails", "ibm", p, expected("ibm", 1000, 700, "rgb", pixels(big)), extra={"SIMFLAKY": "7"})
 
     if not CONVERT:
         print("skip BMP 1-, 4-, 16- and 32-bit, interlaced PNG and restart-marker JPEG: no ImageMagick")
@@ -485,7 +486,8 @@ def simulated_boards_rest(base, big, q8, pal3):
                         ({"SIM": "ibm", "SIMSLOW": "200"}, "IBM PGC at C600"),
                         ({"SIM": "ibm", "SIMSTUCK": "1"}, "IBM PGC at C600"),
                         ({"SIM": "ibm", "SIMSTUCK": "1", "SIMWARM": "0"}, "cold restart done"),
-                        ({"SIM": "ibm", "SIMNOWRITE": "1"}, "writes to the PGC's memory do not stick")):
+                        ({"SIM": "ibm", "SIMNOWRITE": "1"}, "writes to the PGC's memory do not stick"),
+                        ({"SIM": "ibm", "SIMDIE": "20000"}, "restarted to bring back the text display")):
         rc, msg = runenv(extra, "-v", "-d", os.path.join(T, "pal8.bmp"))
         ok = want in msg and "problems 0" in msg
         print("%-4s %-40s %s" % ("ok" if ok else "FAIL", "board: " + want, msg.strip().splitlines()[0]))
@@ -512,6 +514,8 @@ def firmware(roms, exe):
              ["IBM PGC at C600", "showing its picture", "exit 0", "showing the emulator"]),
             ("firmware: fast PC, accesses race the board", ["--emu", "--race", "400", "--out", "fw.ppm"],
              ["-v", "small.bmp"], ["IBM PGC at C600", "(0 cut short)", "exit 0"]),
+            ("firmware: every 50th access cut short", ["--emu", "--flaky", "50", "--out", "fw.ppm"],
+             ["-v", "small.bmp"], ["IBM PGC at C600", "exit 0"]),
             ("firmware: board left mid-command", ["--emu", "--stuck"], ["-d", "small.bmp"],
              ["warm restart done", "answered in hex mode", "exit 0"]),
             ("firmware: board with its reply ring full", ["--emu", "--wedged"], ["-d", "small.bmp"],

@@ -21,8 +21,8 @@ also be written `/c`, `/g` and so on.
 
 ## Download
 
-[downloads/pgcimg-0.1.4.zip](downloads/pgcimg-0.1.4.zip) holds `pgcimg.exe`
-0.1.4, built with OpenWatcom as described under [Building](#building), and
+[downloads/pgcimg-0.1.5.zip](downloads/pgcimg-0.1.5.zip) holds `pgcimg.exe`
+0.1.5, built with OpenWatcom as described under [Building](#building), and
 the license. Unzip it on the DOS machine (PKUNZIP 2.04g or later, or any
 unzip) and run `pgcimg`.
 
@@ -70,6 +70,15 @@ PGC (see Credits).
   that close together, but a 386 does. PGCIMG therefore makes an ISA I/O
   cycle (two reads of port 61h) before every access to the board. That costs
   well under a second for a full screen.
+- In case an access still fails, every byte written to the IBM PGC is read
+  back and written again if it did not stick. Every byte read is read again
+  until two reads agree. `-d` and `-v` report these repeats as "bus
+  retries": more than a handful means the board and the PC's bus do not get
+  on, and a slower ISA bus clock should help.
+- If the board stops answering while its picture is on show, PGCIMG sets the
+  cold restart flag. The board then starts afresh on the emulator display,
+  so the PC's text comes back without a reboot, and PGCIMG says so. (A PC
+  reset alone does not reset the PGC; switching off does.)
 - Turn off BIOS shadowing and caching of C0000h–C7FFFh (often labelled "video
   BIOS shadow" or "video BIOS cacheable"), and keep memory managers off
   C6000h–C67FFh (for EMM386, `X=C600-C67F`). Otherwise the PC reads a copy
@@ -104,7 +113,9 @@ It reports each step as it happens:
 - the rows sent, and the final wait for the board.
 
 On a PGC that is also the PC's only display, the text disappears when PGCIMG
-switches to the picture. The last line before that still shows how far it got.
+switches to the picture. To keep all of it, send it to a file:
+`pgcimg -d picture.bmp > pgclog.txt`. The file is complete once PGCIMG has
+returned to DOS.
 
 To check, without PGCIMG, that the PC really reaches the board, use DEBUG:
 
@@ -282,13 +293,15 @@ The ROMs are IBM copyright and are not included: `6137323.u44` (CRC32
 - **The PGC's 8088** runs the 1984 firmware and shares its 2 KB RAM with the
   PC at C6000h.
 
-The tests run `pgcimg.exe` on it six times:
+The tests run `pgcimg.exe` on it seven times:
 
 - **A normal run:** it must find the IBM PGC and draw exactly the expected
   screen, then restore the emulator display.
 - **A fast PC (`--race 400`):** any access that starts within 400 ns of the
   previous one is cut short. No access may be cut short, and the screen must
   still be exact.
+- **Unreliable accesses (`--flaky 50`):** every 50th access is cut short
+  anyway. The checked accesses must still give the exact screen.
 - **A board left in the middle of a command (`--stuck`):** it must recover.
 - **A board with a full reply buffer (`--wedged`):** it must recover.
 - **BIOS shadowing, reads stale (`--shadow ro`):** it must say that writes

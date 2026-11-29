@@ -29,7 +29,8 @@ behind them, so the firmware waits for the PC to read), --nowarm (writes
 to the warm restart flag are lost), --race NS (an access that starts within
 NS nanoseconds of the previous one is cut short: the write is lost, the read
 returns FFh, as when a fast PC catches the PGC still giving its bus back;
-instruction time is not counted, so this is the harshest case), --shadow ro|rw
+instruction time is not counted, so this is the harshest case), --flaky N
+(every Nth access is cut short the same way), --shadow ro|rw
 (BIOS shadowing of C0000h-C7FFFh: reads from a stale copy, writes lost too
 with rw), --mips (PC speed, default 5: a 386), --seconds (give up after this
 much simulated time).
@@ -57,6 +58,7 @@ ap.add_argument("--stuck", action="store_true")
 ap.add_argument("--wedged", action="store_true")
 ap.add_argument("--nowarm", action="store_true")
 ap.add_argument("--race", type=float, default=0.0)
+ap.add_argument("--flaky", type=int, default=0)
 ap.add_argument("--shadow", choices=("ro", "rw"))
 ap.add_argument("--mips", type=float, default=5.0)
 ap.add_argument("--seconds", type=float, default=120.0)
@@ -227,6 +229,7 @@ def too_soon():
     """--race: an access that starts within a.race ns of the previous one
     ending finds the 8088 still answering the last HOLD, and is cut short."""
     soon = a.race and (H["time"] - H["last"]) * 1000.0 < a.race
+    soon = soon or (a.flaky and H["accesses"] % a.flaky == 0)
     H["cut"] += bool(soon)
     return soon
 
