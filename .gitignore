@@ -1,0 +1,12 @@
+# DOS build output
+*.obj
+*.exe
+*.map
+*.err
+# The IBM PGC ROMs used by tests/ibmpgc.py are IBM copyright: never commit them
+pgc_roms/
+*.u25
+*.u43
+*.u44
+# Python bytecode from the tests
+__pycache__/
