@@ -20,7 +20,7 @@ temporary directory.
 
 Copyright (c) 2026 trguhq.  MIT License: see LICENSE.
 """
-import argparse, os, shutil, struct, subprocess, sys, tempfile, zlib
+import argparse, os, re, shutil, struct, subprocess, sys, tempfile, zlib
 from PIL import Image, ImageFilter
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -509,7 +509,7 @@ def simulated_boards_rest(base, big, q8, pal3):
 def firmware(roms, exe):
     """The DOS program on an emulated PC with IBM's PGC firmware."""
     tool = os.path.join(HERE, "ibmpgc.py")
-    pic = testimage(64, 48)
+    pic = testimage(96, 72)
     pic.save(os.path.join(T, "SMALL.BMP"))
     for name, opts, args, want in (
             ("firmware: picture drawn and display restored", ["--emu", "--out", "fw.ppm"], ["-v", "small.bmp"],
@@ -518,13 +518,25 @@ def firmware(roms, exe):
              ["-v", "small.bmp"], ["IBM PGC at C600", "(0 cut short)", "exit 0"]),
             ("firmware: two runs in a row on a fast PC", ["--emu", "--race", "400", "--runs", "2"],
              ["-v", "small.bmp"], ["run 1: exit 0", "run 2: exit 0 at"]),
-            ("firmware: PC that needs more spacing", ["--emu", "--race", "12000", "--out", "fw.ppm"],
-             ["-d", "small.bmp"], ["spacing raised to", "spacing 14 port reads (started at 4)", "exit 0"]),
+            ("firmware: fast PC starts at 32 port reads", ["--emu", "--out", "fw.ppm"],
+             ["-d", "small.bmp"], ["spacing 32 port reads (started at 32)", "0 bus retries", "exit 0"]),
+            ("firmware: XT-class PC starts at 4", ["--emu", "--mips", "0.4", "--out", "fw.ppm"],
+             ["-d", "small.bmp"], ["spacing 4 port reads (started at 4)", "0 bus retries", "exit 0"]),
+            ("firmware: PC that needs more spacing", ["--emu", "--race", "40000", "--out", "fw.ppm"],
+             ["-d", "small.bmp"], ["spacing raised to", "spacing 41 port reads (started at 32)", "exit 0"]),
+            ("firmware: PGCWAIT fixes the spacing", ["--emu", "--env", "PGCWAIT=8", "--out", "fw.ppm"],
+             ["-d", "small.bmp"], ["spacing 8 port reads (started at 8, from PGCWAIT)", "exit 0"]),
             ("firmware: -d sent to a file, also on screen", ["--emu", "--log", "fw.log"],
              ["-d", "small.bmp"], ["screen: PGCIMG 0.", "screen: Waiting for a key", "log: PGCIMG 0.",
                                    "log: Waiting for a key", "exit 0"]),
             ("firmware: every 50th access cut short", ["--emu", "--flaky", "50", "--out", "fw.ppm"],
              ["-v", "small.bmp"], ["IBM PGC at C600", "exit 0"]),
+            ("firmware: bursts of 4 failures, bus value left", ["--emu", "--flaky", "150", "--burst", "4",
+             "--rubbish", "bus", "--out", "fw.ppm"], ["-v", "small.bmp"], ["exit 0"]),
+            ("firmware: bursts of 12 failures, FFh", ["--emu", "--flaky", "150", "--burst", "12",
+             "--rubbish", "ff", "--out", "fw.ppm"], ["-v", "small.bmp"], ["exit 0"]),
+            ("firmware: bursts of 8 failures, random", ["--emu", "--flaky", "100", "--burst", "8",
+             "--rubbish", "random", "--out", "fw.ppm"], ["-v", "small.bmp"], ["exit 0"]),
             ("firmware: board left mid-command", ["--emu", "--stuck"], ["-d", "small.bmp"],
              ["warm restart done", "answered in hex mode", "exit 0"]),
             ("firmware: board with its reply ring full", ["--emu", "--wedged"], ["-d", "small.bmp"],
@@ -536,11 +548,14 @@ def firmware(roms, exe):
         p = subprocess.run([sys.executable, "-I", tool, "--roms", roms] + opts + [os.path.abspath(exe)] + args,
                            cwd=T, capture_output=True, text=True)
         msg = p.stdout + p.stderr
-        ok = all(x in msg for x in want)
+        ok = all(x in msg for x in want) and "board reported" not in msg
+        # the board must only ever be given the bytes PGCIMG meant
+        rings = re.findall(r"command ring: (\d+) wrong bytes handed over, (\d+) unrun", msg)
+        ok = ok and bool(rings) and all(r == ("0", "0") for r in rings)
         note = ""
         if ok and "--out" in opts:
             frac, worst = compare(pixels(Image.open(os.path.join(T, "fw.ppm")).convert("RGB")),
-                                  expected("ibm", 64, 48, "rgb", pixels(pic)))
+                                  expected("ibm", 96, 72, "rgb", pixels(pic)))
             note = "screen mismatch %.4f%%" % (100 * frac)
             ok = frac == 0
         report(ok, name, "ibm", note, msg)

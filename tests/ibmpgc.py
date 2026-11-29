@@ -30,7 +30,10 @@ to the warm restart flag are lost), --race NS (an access that starts within
 NS nanoseconds of the previous one is cut short: the write is lost, the read
 returns FFh, as when a fast PC catches the PGC still giving its bus back;
 instruction time is not counted, so this is the harshest case), --flaky N
-(every Nth access is cut short the same way), --runs N (run the program N
+(every Nth access is cut short the same way), --burst K (with --flaky, K
+accesses in a row are cut short each time, as while the board is busy), --rubbish ff|random|bus (what
+a read that was cut short returns: FFh, a random byte, or the last value on
+the data bus), --runs N (run the program N
 times in a row; the PGC keeps its state between runs), --desync (the
 firmware's record of the display, byte 4A8h, says "picture" while the
 emulator is on show, as when a warm restart cuts a display switch short),
@@ -38,7 +41,13 @@ emulator is on show, as when a warm restart cuts a display switch short),
 (BIOS shadowing of C0000h-C7FFFh: reads from a stale copy, writes lost too
 with rw), --mips (PC speed, default 5: a 386), --seconds (give up after this
 much simulated time), --log FILE (the program's standard output is sent to
-FILE, as with "> FILE" in DOS; the screen and the file are shown at the end).
+FILE, as with "> FILE" in DOS; the screen and the file are shown at the end),
+--env NAME=VALUE (add to the program's environment; may be repeated).
+
+Each run ends with a summary, which also says how many command bytes the
+board was handed that were not what the PC last wrote there, and how many
+bytes the PC wrote over in the command ring before the board had run them.
+Both must be 0.
 
 Copyright (c) 2026 trguhq.  The PGC hardware model is adapted from
 pgc-gremlin's verilog/pgc_trace.py, which is licensed under the Creative
@@ -47,6 +56,7 @@ file.
 """
 import argparse
 import os
+import random
 import struct
 import sys
 from unicorn import (Uc, UcError, UC_ARCH_X86, UC_MODE_16, UC_HOOK_INTR, UC_HOOK_INSN,
@@ -64,12 +74,15 @@ ap.add_argument("--wedged", action="store_true")
 ap.add_argument("--nowarm", action="store_true")
 ap.add_argument("--race", type=float, default=0.0)
 ap.add_argument("--flaky", type=int, default=0)
+ap.add_argument("--burst", type=int, default=1)
 ap.add_argument("--runs", type=int, default=1)
 ap.add_argument("--desync", action="store_true")
 ap.add_argument("--shadow", choices=("ro", "rw"))
 ap.add_argument("--mips", type=float, default=5.0)
 ap.add_argument("--seconds", type=float, default=120.0)
 ap.add_argument("--log")
+ap.add_argument("--rubbish", choices=("ff", "random", "bus"), default="ff")
+ap.add_argument("--env", action="append", default=[])
 ap.add_argument("--out")
 ap.add_argument("program")
 ap.add_argument("args", nargs=argparse.REMAINDER)
@@ -216,7 +229,9 @@ shadow = bytearray(pg.mem_read(0x28000, 0x400))  # what a BIOS shadow would hold
 
 # ------------------------------------------------------------------- the PC
 H = {"time": 0.0, "exit": None, "tick": 0, "accesses": 0, "keys": 0, "last": -1.0, "cut": 0,
-     "screen": "", "commits": 0}
+     "screen": "", "commits": 0, "bus": 0xFF, "burst": 0, "wrong": 0, "overwrote": 0}
+want = bytearray(256)                   # what the PC meant to write in the command ring
+RNG = random.Random(1)
 
 
 def advance(us, pgc_runs=True):
@@ -238,9 +253,21 @@ def too_soon():
     """--race: an access that starts within a.race ns of the previous one
     ending finds the 8088 still answering the last HOLD, and is cut short."""
     soon = a.race and (H["time"] - H["last"]) * 1000.0 < a.race
-    soon = soon or (a.flaky and H["accesses"] % a.flaky == 0)
+    if a.flaky and H["accesses"] % a.flaky == 0:
+        H["burst"] = a.burst                    # this and the next burst-1
+    soon = soon or H["burst"] > 0
+    H["burst"] -= 1
     H["cut"] += bool(soon)
     return soon
+
+
+def cut_read():
+    """What a read that was cut short returns (--rubbish)."""
+    if a.rubbish == "random":
+        return RNG.randrange(256)
+    if a.rubbish == "bus":                      # the last value on the data bus
+        return H["bus"]
+    return 0xFF
 
 
 def comm_read(u, off, size, data):
@@ -252,7 +279,8 @@ def comm_read(u, off, size, data):
         cut = too_soon()
         advance(1.0, pgc_runs=False)
         o = (off + i) & 0x3FF
-        b = 0xFF if cut else shadow[o] if a.shadow else comm(o)
+        b = cut_read() if cut else shadow[o] if a.shadow else comm(o)
+        H["bus"] = b
         v |= b << (8 * i)
         H["last"] = H["time"]
     return v
@@ -267,6 +295,16 @@ def comm_write(u, off, size, value, data):
         advance(1.0, pgc_runs=False)
         H["last"] = H["time"]
         o, b = (off + i) & 0x3FF, (value >> (8 * i)) & 0xFF
+        H["bus"] = b
+        if o < 0x100:                   # the command ring: a byte the board
+            r, w = comm(0x301), comm(0x300)     # has not run yet must not
+            if (o - r) & 255 < (w - r) & 255:   # be written over
+                H["overwrote"] += 1
+            want[o] = b
+        elif o == 0x300 and not cut and not a.shadow:
+            for k in range(comm(0x300), comm(0x300) + ((b - comm(0x300)) & 255)):
+                if comm(k & 255) != want[k & 255]:      # a byte handed over
+                    H["wrong"] += 1                     # is not the PC's
         if cut or (a.nowarm and o == 0x307):    # lost
             continue
         if a.shadow == "rw":
@@ -279,7 +317,8 @@ def comm_write(u, off, size, value, data):
 
 def port_in(u, port, size, data):
     advance(1.0)                        # an ISA I/O cycle; the PGC runs
-    return 0x20 if port == 0x61 else 0xFF
+    H["bus"] = 0x20 if port == 0x61 else 0xFF
+    return H["bus"]
 
 
 def port_out(u, port, size, value, data):
@@ -447,7 +486,8 @@ def run_program(n):
         v = struct.unpack("<H", pc.mem_read(ad, 2))[0]
         pc.mem_write(ad, struct.pack("<H", (v + LOAD) & 0xFFFF))
     env = "".join("%s=%s\0" % kv for kv in (("PATH", "C:\\"), ("COMSPEC", "C:\\COMMAND.COM")) +
-                  tuple((k, os.environ[k]) for k in ("PG1281",) if k in os.environ))
+                  tuple((k, os.environ[k]) for k in ("PG1281",) if k in os.environ) +
+                  tuple(tuple(e.split("=", 1)) for e in a.env))
     pc.mem_write(ENV * 16, env.encode() + b"\0\1\0C:\\PROGRAM.EXE\0")
     tail = (" " + " ".join(a.args)).encode() if a.args else b""
     psp = bytearray(256)
@@ -475,8 +515,9 @@ def run_program(n):
     if H["exit"] is None:
         say("still running after %.0f simulated seconds, at %04x:%04x" %
             (H["time"] / 1e6, r(UC_X86_REG_CS), r(UC_X86_REG_IP)))
-    say("run %d: exit %s at %.1f simulated seconds; %d board accesses (%d cut short); PGC showing %s; 300-30F %s" % (
-        n, H["exit"], H["time"] / 1e6, H["accesses"], H["cut"],
+    say("run %d: exit %s at %.1f simulated seconds; %d board accesses (%d cut short); "
+        "command ring: %d wrong bytes handed over, %d unrun bytes written over; PGC showing %s; 300-30F %s" % (
+        n, H["exit"], H["time"] / 1e6, H["accesses"], H["cut"], H["wrong"], H["overwrote"],
         "its picture" if P["func"] & 2 else "the emulator", bytes(pg.mem_read(0x28300, 16)).hex(" ")))
     return H["exit"]
 

@@ -42,7 +42,7 @@ typedef unsigned long u32;
 /* Major.minor.patch: the patch number goes up with every pushed code
  * change, and after 99 the minor number goes up instead (0.1.99 is
  * followed by 0.2.0). */
-#define VERSION "0.1.7"
+#define VERSION "0.1.8"
 
 #define MAXSCR 2048             /* the largest screen side handled */
 #define MAXW 16000U             /* widest picture: an RGB row fits 64 KB */
@@ -70,7 +70,9 @@ typedef unsigned long u32;
 /* ------------------------------------------------------------------ */
 static unsigned gap_reads = 4;  /* port reads before each board access */
 static unsigned gap_first = 4;  /* the number it started at */
+static int gap_fixed;           /* set by PGCWAIT: it stays as it is */
 #define GAP_MAX 64              /* the most it is raised to */
+static u8 last61;               /* the value last read from port 61h */
 
 #ifndef PEEKB                   /* (a host test harness may supply these) */
 static u8 far *win;
@@ -84,7 +86,7 @@ static void gap_wait(void)
 {
     unsigned i;
     for (i = 0; i < gap_reads; ++i)
-        (void)PORT61();
+        last61 = (u8)PORT61();
 }
 
 #define GAP()       gap_wait()
@@ -188,6 +190,21 @@ static void wait_start(void)
     tick_count = 0;
 }
 
+/* Whether this is faster than an XT-class PC, from how often it can read
+ * the BIOS tick within one tick: about 4,000 times on a 4.77 MHz 8088,
+ * 15,000 on an 8 MHz 286 and far more on a 386. */
+static int fast_pc(void)
+{
+    unsigned n = 0;
+    u8 t = BIOSTICK();
+    while (BIOSTICK() == t)     /* (from the start of a tick) */
+        ;
+    t = BIOSTICK();
+    while (BIOSTICK() == t && n < 30000U)
+        ++n;
+    return n >= 15000U;
+}
+
 /* Pause, then report whether 'ticks' timer ticks have passed (or, while
  * looking for a board, whether Esc was pressed). */
 static int wait_over(unsigned ticks)
@@ -223,6 +240,9 @@ static unsigned scr_w = 640, scr_h = 480;
 static int dac8;                /* 8 bits per primary in the LUT, else 4 */
 static int dead;                /* the board stopped answering */
 static unsigned board_err;      /* last error code the board reported */
+static unsigned first_err;      /* the first one */
+static unsigned long err_count; /* how many */
+static unsigned rows_sent;      /* screen rows sent so far */
 static const char *err;         /* what went wrong, if anything */
 
 /* ------------------------------------------------------------------ */
@@ -251,7 +271,12 @@ static const char *err;         /* what went wrong, if anything */
 #define P_ERREN   0x308         /* error reporting enable */
 #define P_TYPE    0x3F8         /* board type (below) */
 
-static unsigned pgc_w;          /* our copy of the command write pointer */
+/* The host keeps its own copy of each pointer it owns, and checks each
+ * one the board owns before believing it. */
+static unsigned pgc_w;          /* command write pointer */
+static unsigned pgc_sent;       /* ... as last given to the board */
+static unsigned pgc_r;          /* the board's command read pointer */
+static unsigned rep_r, err_r;   /* reply and error ring read pointers */
 static unsigned pgc_room;       /* command bytes known to be free */
 static unsigned pgc_limit;      /* ticks to wait for room or a reply */
 static int pgc_matrox;          /* takes Matrox's LUTX */
@@ -265,11 +290,27 @@ static u8 pgc_display;          /* display shown at startup (DISPLA) */
  * not stick; a byte read is read again until three reads agree.  The
  * repeats are counted, and reported by -d and -v. */
 static unsigned long bus_retries;      /* writes that did not read back */
+static unsigned long bad_reads;        /* pointers read that cannot be */
 static unsigned long read_changes;     /* reads that differed (the board
                                         * also moves its own pointers) */
 static unsigned bad_n;          /* -d: the first failed writes */
 static u16 bad_at[8];
 static u8 bad_want[8], bad_got[8];
+
+/* Accesses keep failing: more spacing, by a quarter, up to GAP_MAX port
+ * reads (not when PGCWAIT chose it).  Failures now and then are normal
+ * on a fast PC and are simply repeated; only one access failing three
+ * times in a row raises it. */
+static void slower(unsigned o)
+{
+    if (gap_fixed || gap_reads >= GAP_MAX)
+        return;
+    gap_reads += gap_reads / 4 + 1;
+    if (gap_reads > GAP_MAX)
+        gap_reads = GAP_MAX;
+    note("  [accesses at %03Xh keep failing: spacing raised to %u]\n",
+         o, gap_reads);
+}
 
 /* A byte from the board: the same value three reads in a row, since a
  * failed read can return the same rubbish twice. */
@@ -290,53 +331,153 @@ static u8 pgc_get(unsigned o)
     return a;
 }
 
-/* A byte to the board: written until it reads back twice.  A write
- * that did not stick means accesses are too close together for this PC
- * and board, so the spacing goes up by a quarter each time, up to
- * GAP_MAX port reads: it settles at what the PC needs, and on a PC that
- * needs none (an XT) it stays where it started. */
-static void pgc_set(unsigned o, unsigned v)
+/* A read that is cut short gets no answer from the board, and returns
+ * what is left on the PC's data bus: FFh, or the value of the port 61h
+ * read just before it.  A byte read with one of those values may not
+ * come from the board at all. */
+static int doubtful(unsigned v)
+{
+    return v == 0xFF || v == last61;
+}
+
+/* A byte to the board: written until it reads back twice.  If the
+ * byte's value is doubtful, a failed read could have looked like a good
+ * one, so it is checked once more after a pause: at once (wait_check)
+ * or, for command bytes, just before they are handed to the board. */
+static u8 ring[256];            /* the command bytes written */
+static u8 recheck[32];          /* command bytes to check again (bits) */
+
+static int pgc_put_byte(unsigned o, unsigned v, int wait_check)
 {
     u8 b;
     int i;
-    for (i = 0; i < 16; ++i) {
+    for (i = 0; i < 24; ++i) {
         POKEB(o, v);
         b = PEEKB(o);
-        if (b == (u8)v && PEEKB(o) == (u8)v)
-            return;
+        if (b == (u8)v && PEEKB(o) == (u8)v) {
+            if (!doubtful(v))
+                return 0;
+            if (!wait_check)
+                return 1;
+            io_pause();
+            b = pgc_get(o);
+            if (b == (u8)v)
+                return 0;
+        }
         ++bus_retries;
         if (bad_n < 8) {
             bad_at[bad_n] = (u16)o;
             bad_want[bad_n] = (u8)v;
             bad_got[bad_n++] = b;
         }
-        if (gap_reads < GAP_MAX) {
-            gap_reads += gap_reads / 4 + 1;
-            if (gap_reads > GAP_MAX)
-                gap_reads = GAP_MAX;
-            note("  [a write at %03Xh did not stick: spacing raised to %u]\n",
-                 o, gap_reads);
-        }
+        if (i % 3 == 2)
+            slower(o);
     }
+    return 0;
+}
+
+static void pgc_set(unsigned o, unsigned v)
+{
+    (void)pgc_put_byte(o, v, 1);
+}
+
+/* A pointer the board owns.  A doubtful value is only believed when a
+ * second read after a pause agrees. */
+static u8 pgc_ptr(unsigned o)
+{
+    u8 v = pgc_get(o);
+    int i;
+    for (i = 0; i < 8 && doubtful(v); ++i) {
+        io_pause();
+        if (pgc_get(o) == v)
+            break;
+        v = pgc_get(o);
+    }
+    return v;
+}
+
+/* The board's command read pointer.  It only moves forward, and never
+ * past the write pointer it was given, so a value outside that range is
+ * a read that failed: believing it would let new commands overwrite
+ * ones the board has not run yet.  If no good value comes, the board is
+ * taken to have made no progress. */
+static unsigned pgc_cmd_r(void)
+{
+    unsigned r;
+    int i;
+    for (i = 0; i < 12; ++i) {
+        r = pgc_ptr(P_CMD_R);
+        if (((r - pgc_r) & 255) <= ((pgc_sent - pgc_r) & 255)) {
+            pgc_r = r;
+            return r;
+        }
+        ++bad_reads;
+        if (i % 3 == 2)
+            slower(P_CMD_R);
+    }
+    return pgc_r;
+}
+
+/* Hex mode error codes (PG-640A User's Manual, table 3.9). */
+static const char *const err_names[12] = {
+    "", "parameter out of range", "wrong data type", "out of memory",
+    "arithmetic overflow", "wrong data type", "opcode not recognized",
+    "recursion in command list", "command lists nested too deep",
+    "string or command list too long", "area fill error", "missing parameter"
+};
+
+static const char *err_name(unsigned e)
+{
+    return err_names[e < 12 ? e : 0];
 }
 
 /* Read the error ring.  A board whose error ring is full stops taking
- * commands, so every wait drains it. */
+ * commands, so every wait drains it.  In hex mode the board reports
+ * codes 1 to 11 only: anything else means the write pointer was misread,
+ * and the rest waits for the next time. */
 static void pgc_errors(void)
 {
-    unsigned r = pgc_get(P_ERR_R), n;
-    for (n = 0; n < 256 && r != pgc_get(P_ERR_W); ++n) {
-        board_err = pgc_get(P_ERR + r);
-        r = (r + 1) & 255;
-        pgc_set(P_ERR_R, r);
+    unsigned n, e, w = pgc_ptr(P_ERR_W);
+    for (n = 0; n < 256 && err_r != w; ++n) {
+        e = pgc_get(P_ERR + err_r);
+        if (e == 0 || e > 11) {
+            ++bad_reads;
+            return;
+        }
+        board_err = e;
+        if (err_count++ == 0)
+            first_err = e;
+        if (err_count <= 4)
+            note("  [the board reports error %u (%s) after %u rows]\n",
+                 e, err_name(e), rows_sent);
+        err_r = (err_r + 1) & 255;
+        pgc_set(P_ERR_R, err_r);
     }
 }
 
-/* Tell the board about the bytes queued so far. */
+/* Tell the board about the bytes queued so far, once those with a
+ * doubtful value have been checked again. */
 static void pgc_send(void)
 {
-    if (!dead)
-        pgc_set(P_CMD_W, pgc_w);
+    unsigned i;
+    int paused = 0;
+    if (dead)
+        return;
+    for (i = pgc_sent; i != pgc_w; i = (i + 1) & 255) {
+        if (recheck[i >> 3] & (1 << (i & 7))) {
+            recheck[i >> 3] &= ~(1 << (i & 7));
+            if (!paused) {
+                io_pause();
+                paused = 1;
+            }
+            if (pgc_get(P_CMD + i) != ring[i]) {
+                ++bus_retries;
+                pgc_set(P_CMD + i, ring[i]);
+            }
+        }
+    }
+    pgc_set(P_CMD_W, pgc_w);
+    pgc_sent = pgc_w;
 }
 
 /* Queue one command byte.  The read pointer is only polled when the
@@ -349,7 +490,7 @@ static void pgc_put(unsigned b)
     if (pgc_room == 0) {
         pgc_send();
         wait_start();
-        while ((pgc_room = (pgc_get(P_CMD_R) - pgc_w - 1) & 255) < 16) {
+        while ((pgc_room = (pgc_cmd_r() - pgc_w - 1) & 255) < 16) {
             pgc_errors();
             if (wait_over(pgc_limit)) {
                 dead = 1;
@@ -357,7 +498,9 @@ static void pgc_put(unsigned b)
             }
         }
     }
-    pgc_set(P_CMD + pgc_w, b);
+    ring[pgc_w] = (u8)b;
+    if (pgc_put_byte(P_CMD + pgc_w, b, 0))
+        recheck[pgc_w >> 3] |= 1 << (pgc_w & 7);
     pgc_w = (pgc_w + 1) & 255;
     --pgc_room;
     if ((pgc_w & 63) == 0)      /* let the board start on long commands */
@@ -373,16 +516,15 @@ static void pgc_int(unsigned v)
 /* Read n read-back bytes, waiting up to 'ticks'. */
 static int pgc_read(u8 *buf, unsigned n, unsigned ticks)
 {
-    unsigned r;
     if (dead)
         return 0;
     pgc_send();
     wait_start();
     while (n) {
-        r = pgc_get(P_REPLY_R);
-        if (r != pgc_get(P_REPLY_W)) {
-            *buf++ = pgc_get(P_REPLY + r);
-            pgc_set(P_REPLY_R, (r + 1) & 255);
+        if (rep_r != pgc_ptr(P_REPLY_W)) {
+            *buf++ = pgc_get(P_REPLY + rep_r);
+            rep_r = (rep_r + 1) & 255;
+            pgc_set(P_REPLY_R, rep_r);
             --n;
         } else {
             pgc_errors();
@@ -426,8 +568,10 @@ static void note_bytes(const char *what, unsigned o, unsigned n)
  * whose reply ring is full waits, mid-command, for the host to read. */
 static void pgc_discard(void)
 {
-    pgc_set(P_REPLY_R, pgc_get(P_REPLY_W));
-    pgc_set(P_ERR_R, pgc_get(P_ERR_W));
+    rep_r = pgc_ptr(P_REPLY_W);
+    pgc_set(P_REPLY_R, rep_r);
+    err_r = pgc_ptr(P_ERR_W);
+    pgc_set(P_ERR_R, err_r);
 }
 
 /* "CX " selects hex mode from either mode.  Then COLOR 5Ah and FLAGRD 4
@@ -436,10 +580,22 @@ static void pgc_discard(void)
 static int pgc_hello(unsigned ticks)
 {
     u8 b;
-    unsigned n;
+    unsigned n, w, r;
     dead = 0;
-    pgc_w = pgc_get(P_CMD_W);
+    /* Start where the board is.  Once it has run what it was given, its
+     * command read and write pointers agree, which also shows that they
+     * were read right. */
+    wait_start();
+    do {
+        w = pgc_ptr(P_CMD_W);
+        r = pgc_ptr(P_CMD_R);
+    } while (w != r && !wait_over(SECONDS(1)));
+    if (w != r)
+        note("  command pointers %02X and %02X do not agree\n", w, r);
+    pgc_w = pgc_sent = w;
+    pgc_r = r;
     pgc_room = 0;
+    memset(recheck, 0, sizeof recheck);
     pgc_put('C');
     pgc_put('X');
     pgc_put(' ');
@@ -581,7 +737,7 @@ static int pgc_open(void)
         "Matrox PG-1280 (PGC)", "Matrox PG-640 (PGC)",
         "Matrox PG-640A (PGC)", "Matrox (PGC)", "Matrox SM-640 (PGC)"
     };
-    u8 b[8];
+    u8 b[8], b2[8];
     unsigned type, x1, x2, y1, y2;
 
     if (!pgc_try(0xC600) && (quit || !pgc_try(0xC640)))
@@ -603,34 +759,42 @@ static int pgc_open(void)
     board_name = pgc_matrox ? names[type < 5 ? type : 3]
                : type == 3 ? "IBM PGC" : "PGC-compatible";
     dac8 = pgc_matrox;          /* LUTX sets 8-bit LUT entries */
-    board_err = 0;
+    board_err = first_err = 0;
+    err_count = 0;
     note("  board type %u: %s\n", type, board_name);
 
     /* FLAGRD 5: the display shown now, to restore it at the end.  Then
-     * RESETF sets the viewport to the whole screen, and FLAGRD 21 reads
-     * it as x1 x2 y1 y2.  Anything odd keeps 640 x 480. */
+     * RESETF sets the viewport to the whole screen. */
     if (!pgc_flagrd(5, &pgc_display, 1, pgc_limit)) {
         note("  no answer to FLAGRD 5\n");
         dead = 1;
         return 0;
     }
-    pgc_put(0x04);
-    if (!pgc_flagrd(21, b, 8, pgc_limit)) {
-        note("  no answer to FLAGRD 21\n");
-        dead = 1;
-        return 0;
-    }
-    x1 = b[0] | (b[1] << 8);
-    x2 = b[2] | (b[3] << 8);
-    y1 = b[4] | (b[5] << 8);
-    y2 = b[6] | (b[7] << 8);
-    note("  display %u, viewport %u-%u x %u-%u\n", pgc_display, x1, x2, y1, y2);
+    note("  display %u\n", pgc_display);
     if (pgc_display > 1)        /* (only 0 and 1 exist) */
         pgc_display = 1;
-    if (x1 == 0 && y1 == 0 && x2 >= 639 && x2 < MAXSCR &&
-        y2 >= 479 && y2 < MAXSCR) {
-        scr_w = x2 + 1;
-        scr_h = y2 + 1;
+    pgc_put(0x04);
+    /* The IBM PGC's screen is 640 x 480.  Other boards are asked: FLAGRD
+     * 21 reads the viewport as x1 x2 y1 y2, twice, since a wrong screen
+     * size would put the whole picture outside the screen.  Anything odd
+     * keeps 640 x 480. */
+    if (type != 3) {
+        if (!pgc_flagrd(21, b, 8, pgc_limit) ||
+            !pgc_flagrd(21, b2, 8, pgc_limit)) {
+            note("  no answer to FLAGRD 21\n");
+            dead = 1;
+            return 0;
+        }
+        x1 = b[0] | (b[1] << 8);
+        x2 = b[2] | (b[3] << 8);
+        y1 = b[4] | (b[5] << 8);
+        y2 = b[6] | (b[7] << 8);
+        note("  viewport %u-%u x %u-%u\n", x1, x2, y1, y2);
+        if (memcmp(b, b2, 8) == 0 && x1 == 0 && y1 == 0 && x2 >= 639 &&
+            x2 < MAXSCR && y2 >= 479 && y2 < MAXSCR) {
+            scr_w = x2 + 1;
+            scr_h = y2 + 1;
+        }
     }
     pgc_put(0xED);              /* LUTSAV: keep the LUT for the end */
     pgc_send();
@@ -711,7 +875,7 @@ static void pgc_close(void)
         pgc_put(' ');
         pgc_send();
         wait_start();
-        while (!dead && pgc_get(P_CMD_R) != pgc_w && !wait_over(SECONDS(2)))
+        while (!dead && pgc_cmd_r() != pgc_sent && !wait_over(SECONDS(2)))
             pgc_errors();
         /* The firmware finishes a display switch over the next frames
          * (LUT, then display mode): leave it time to do so. */
@@ -1117,7 +1281,6 @@ static int mode;                /* how rows are mapped (below) */
 static u32 s_num = 1, s_den = 1;
 static unsigned out_x, out_y, out_w, out_h, skip_x, skip_y;
 static u16 xmap[MAXSCR];        /* source byte offset of each column */
-static unsigned rows_sent;      /* screen rows sent so far (for -d) */
 static u8 line[MAXSCR];         /* the screen row being built */
 
 /* Ordered dithering: quantize each 0-255 value to a level, plus one
@@ -2398,10 +2561,17 @@ int main(int argc, char **argv)
         return 1;
     }
     setvbuf(fp, NULL, _IOFBF, 4096);
-    if (getenv("PGCWAIT") != NULL) {     /* port reads before each access */
+    /* The spacing (port reads before each board access) starts at 32 on
+     * a fast PC, which needs it, and 4 on an XT-class PC, which does not;
+     * PGCWAIT sets it instead, for good. */
+    if (getenv("PGCWAIT") != NULL) {
         gap_reads = (unsigned)atoi(getenv("PGCWAIT"));
-        if (gap_reads < 1 || gap_reads > 1000)
-            gap_reads = 4;
+        gap_fixed = 1;
+    } else if (fast_pc())
+        gap_reads = 32;
+    if (gap_reads < 1 || gap_reads > 1000) {
+        gap_reads = 4;
+        gap_fixed = 0;
     }
     gap_first = gap_reads;
     note("PGCIMG " VERSION ": diagnosing %s\n", name);
@@ -2437,22 +2607,27 @@ int main(int argc, char **argv)
             say("Board:   %s at %04X:0000, %ux%u, %d-bit LUT\n",
                 board_name, board_seg, scr_w, scr_h, dac8 ? 8 : 4);
         if (board == PGC)
-            say("Bus:     %lu bus retries, spacing %u port reads\n",
-                bus_retries, gap_reads);
+            say("Bus:     %lu bus retries, %lu bad pointer reads, spacing %u port reads\n",
+                bus_retries, bad_reads, gap_reads);
         if (shown)
             say("Picture: %s %ux%u, shown %ux%u\n",
                 img_type, img_w, img_h, out_w, out_h);
     }
-    if (board_err)
+    if (err_count)
+        say("pgcimg: the board reported %lu error%s: the first %u (%s), the last %u (%s)\n",
+            err_count, err_count > 1 ? "s" : "", first_err, err_name(first_err),
+            board_err, err_name(board_err));
+    else if (board_err)
         say("pgcimg: the board reported error %u\n", board_err);
     if (err == NULL && dead)
         err = "the board stopped answering";
     if (pgc_reset)
         say("pgcimg: the board was restarted to bring back the text display\n");
     if (opt_debug) {
-        say("%lu bus retries (writes that did not read back), %lu reads "
-            "that changed;\nspacing %u port reads (started at %u)\n",
-            bus_retries, read_changes, gap_reads, gap_first);
+        say("%lu bus retries (writes that did not read back), %lu bad pointer "
+            "reads,\n%lu reads that changed; spacing %u port reads (started at %u%s)\n",
+            bus_retries, bad_reads, read_changes, gap_reads, gap_first,
+            gap_fixed ? ", from PGCWAIT" : "");
         for (i = 0; i < (int)bad_n; ++i)
             say("  wrote %02X at %03Xh, read back %02X\n",
                 bad_want[i], bad_at[i], bad_got[i]);
