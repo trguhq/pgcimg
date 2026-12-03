@@ -8,8 +8,9 @@ Two CPUs run on the unicorn emulator (pip install unicorn):
 - the PC, in real mode, with a minimal DOS (EXE loader, files, memory,
   keyboard, console), the BIOS timer tick and port 61h;
 - the PGC's 8088, running the 1984 IBM firmware, with the board hardware
-  that the firmware uses (LUT, display and mode registers, multi-pel write
-  modes, a vertical interrupt every 1/60 s).
+  that the firmware uses (LUT, display and mode registers, the write modes
+  that fill up to 20 pels at once and the nibble write enables, a vertical
+  interrupt every 1/60 s).
 
 The PC reaches the PGC's 2 KB RAM through the communication area at
 C6000h-C63FFh.  While the PC accesses it, the PGC's 8088 is held, as on the
@@ -46,6 +47,8 @@ with rw), --mips (PC speed, default 5: a 386), --seconds (give up after this
 much simulated time), --log FILE (the program's standard output is sent to
 FILE, as with "> FILE" in DOS; the screen and the file are shown at the end),
 --env NAME=VALUE (add to the program's environment; may be repeated).
+With --modes and no program, the PGC's 8088 instead makes the write mode and
+nibble checks of IBM's display memory test on the model and reports them.
 
 Each run ends with a summary, which also says how many command bytes the
 board was handed that were not what the PC last wrote there, and how many
@@ -63,7 +66,7 @@ import random
 import struct
 import sys
 from unicorn import (Uc, UcError, UC_ARCH_X86, UC_MODE_16, UC_HOOK_INTR, UC_HOOK_INSN,
-                     UC_HOOK_MEM_WRITE)
+                     UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE)
 from unicorn.x86_const import (UC_X86_REG_AX, UC_X86_REG_BX, UC_X86_REG_CX, UC_X86_REG_DX,
                                UC_X86_REG_CS, UC_X86_REG_IP, UC_X86_REG_SP, UC_X86_REG_SS,
                                UC_X86_REG_DS, UC_X86_REG_ES, UC_X86_REG_EFLAGS,
@@ -90,9 +93,12 @@ ap.add_argument("--log")
 ap.add_argument("--rubbish", choices=("ff", "random", "bus"), default="ff")
 ap.add_argument("--env", action="append", default=[])
 ap.add_argument("--out")
-ap.add_argument("program")
+ap.add_argument("--modes", action="store_true")
+ap.add_argument("program", nargs="?")
 ap.add_argument("args", nargs=argparse.REMAINDER)
 a = ap.parse_args()
+if not a.modes and not a.program:
+    ap.error("the program to run is missing")
 
 PGC_MIPS = 0.7                          # an 8 MHz 8088: instructions per us
 FRAME = int(PGC_MIPS * 16683)           # instructions per 60 Hz frame
@@ -115,8 +121,8 @@ for line in range(512):                 # except U43 at offsets 300-3FF
     base = 0x80000 + line * 1024 + 0x300
     pg.mem_write(base, bytes(hi[(base + i) & 0x7FFF] for i in range(0x100)))
 pg.mem_map(0x18000, 0x8000)             # emulator RAM
-P = {"accel": 0, "param": [0] * 16, "lut": bytearray(512), "func": 0,
-     "since_irq": 0, "irq": False, "budget": 0.0, "dead": None}
+P = {"mode": 0, "nibble": 6, "fix": None, "param": [0] * 16, "lut": bytearray(512),
+     "func": 0, "since_irq": 0, "irq": False, "budget": 0.0, "dead": None}
 
 
 def hw_read(u, off, size, base):
@@ -135,8 +141,12 @@ def hw_write(u, off, size, val, base):
     addr = base + off
     if 0x10000 <= addr < 0x10020:
         P["param"][(addr - 0x10000) >> 1] = val & 0xFF
-    if 0x32020 <= addr < 0x32040:       # MODE: multi-pel write mode
-        P["accel"] = (addr - 0x32020) >> 1
+    for i in range(size):               # A14-13 = 01: MODE and NIBBLE
+        if 0x32000 <= addr + i < 0x34000:
+            if (addr + i) & 1:          # NIBBLE (odd): bit 2 = high nibble
+                P["nibble"] = (val >> (8 * i)) & 0xFF   # written, bit 1 = low
+            else:                       # MODE (even): the address is the data,
+                P["mode"] = ((addr + i) >> 1) & 15  # A4-A1 (A5 = BOARDEN)
     if 0x30000 <= addr < 0x30200:       # LUT: even byte R<<4|G, odd byte B
         for i in range(size):
             P["lut"][addr - 0x30000 + i] = (val >> (8 * i)) & 0xFF
@@ -147,26 +157,113 @@ def hw_write(u, off, size, val, base):
 for base, size in [(0x10000, 0x1000), (0x30000, 0x10000)]:
     pg.mmio_map(base, size, hw_read, base, hw_write, base)
 
+# Write modes (pgc-gremlin's model of the memory card).  A line's pels form
+# groups of 20: 5 banks of 4 lanes, pel x in bank (x / 4) mod 5, lane x mod 4.
+# MODE bits 3-2 choose the banks a write goes to (the target's, all five, up
+# to the target's, from the target's on) and bits 1-0 the lanes in each of
+# them, the same way; every pel chosen gets the byte.  IBM's display memory
+# test writes pel 6 in modes 1, 2, 3, 5, 9 and 13 and expects pels 4-7, 4-6,
+# 6-7, 0-19, 0-7 and 4-19.  NIBBLE can keep either half of every pel chosen.
+SPAN = ((0, 0), (1, 1), (1, 0), (0, 1))   # MODE field: (from 0?, to the end?)
+KEEP = (0xFF, 0xF0, 0x0F, 0x00)         # bits kept, by NIBBLE bits 2-1
+
+
+def pels(addr, d):
+    """One byte written to display memory at addr, as the memory card does."""
+    off = addr - 0x80000
+    x, m = off & 1023, P["mode"]
+    if x >= 640:                        # beyond the memory card's 640 pels
+        m = 0
+    keep = KEEP[(P["nibble"] >> 1) & 3]
+    group = addr - x % 20
+    bank, lane = (x >> 2) % 5, x & 3
+    lo, hi = SPAN[m >> 2]
+    banks = range(0 if lo else bank, 5 if hi else bank + 1)
+    lo, hi = SPAN[m & 3]
+    lanes = slice(0 if lo else lane, 4 if hi else lane + 1)
+    for b in banks:
+        word = bytearray(pg.mem_read(group + 4 * b, 4))
+        word[lanes] = bytes(o & keep | d & ~keep for o in word[lanes])
+        pg.mem_write(group + 4 * b, bytes(word))
+
+
+def vram_fix(*_):
+    """Unicorn stores the CPU's own value after vram_w: put the right one back
+    before anything can see it."""
+    if P["fix"]:
+        pg.mem_write(*P["fix"])
+        P["fix"] = None
+
 
 def vram_w(u, access, addr, size, value, data):
-    """Multi-pel write modes: one CPU write fills several pixels."""
-    if P["accel"] and size == 1:
-        off = addr - 0x80000
-        m = P["accel"]
-        d = bytes([value & 0xFF])
-
-        def fill(s, e):
-            if e > s:
-                pg.mem_write(0x80000 + s, d * (e - s))
-        if m == 1: fill(off, off + 4)
-        elif m == 2: fill(off & ~3, off + 1)
-        elif m == 3: fill(off, (off + 4) & ~3)
-        elif m == 5: fill(off, off + 20)
-        elif m == 9: fill(off - ((off % 1024) % 20), (off + 4) & ~3)
-        elif m == 13: fill(off, (off + 20) - ((off % 1024) + 20) % 20)
+    """Write modes and nibble enables: one CPU write can change up to 20 pels."""
+    vram_fix()
+    if P["mode"] == 0 and P["nibble"] & 6 == 6:
+        return                          # one pel, all bits: a plain write
+    for i in range(size):               # an 8088 writes a word as two bytes
+        pels(addr + i, (value >> (8 * i)) & 0xFF)
+    now = bytes(pg.mem_read(addr, size))
+    if now != (value & ((1 << (8 * size)) - 1)).to_bytes(size, "little"):
+        P["fix"] = (addr, now)
 
 
 pg.hook_add(UC_HOOK_MEM_WRITE, vram_w, begin=0x80000, end=0xFFFFF)
+pg.hook_add(UC_HOOK_MEM_READ, vram_fix, begin=0x80000, end=0xFFFFF)
+
+
+def check_modes():
+    """--modes: the PGC's 8088 makes the write mode and nibble checks of IBM's
+    display memory test.  Returns the number that went wrong."""
+    pg.mem_write(0x28000, b"\x88\x07\x8A\x07")    # mov [bx],al; mov al,[bx]
+    pg.reg_write(UC_X86_REG_CS, 0x2800)
+
+    def put(addr, v=0):
+        pg.reg_write(UC_X86_REG_DS, addr >> 4)
+        pg.reg_write(UC_X86_REG_BX, addr & 15)
+        pg.reg_write(UC_X86_REG_AX, v)
+        pg.emu_start(0x28000, 0x28002)
+
+    def get(addr):
+        pg.reg_write(UC_X86_REG_DS, addr >> 4)
+        pg.reg_write(UC_X86_REG_BX, addr & 15)
+        pg.emu_start(0x28002, 0x28004)
+        return pg.reg_read(UC_X86_REG_AX) & 0xFF
+
+    def run(reg, nib, under, d, line):
+        put(0x32001, 6)                 # mode 0, both nibbles: set pels 0-23
+        put(0x32000)
+        for x in range(24):
+            put(line + x, under)
+        put(reg)
+        put(0x32001, nib)
+        put(line + 6, d)                # pel 6, as IBM's test
+        pels = [get(line + x) for x in range(24)]
+        vram_fix()
+        return pels, bytes(pg.mem_read(line, 24))
+
+    bad = 0
+    for n, (mode, first, last) in enumerate(((1, 4, 7), (2, 4, 6), (3, 6, 7), (5, 0, 19),
+                                             (9, 0, 7), (13, 4, 19))):
+        for k, reg in enumerate((0x32000 + 2 * mode, 0x32020 + 2 * mode)):  # BOARDEN off, on
+            line = 0x80000 + 1024 * (2 * n + k)
+            got, mem = run(reg, 6, 0, 0xA5, line)
+            ok = got == [0xA5 if first <= x <= last else 0 for x in range(24)] and got == list(mem)
+            hit = [x for x in range(24) if got[x]]
+            say("MODE %05X (mode %d): pels %d-%d written%s" % (
+                reg, mode, hit[0], hit[-1], "" if ok else ", wrong: IBM's test expects %d-%d" % (first, last)))
+            bad += not ok
+    for nib, d, want in ((4, 0x55, 0x5F), (2, 0x55, 0xF5)):
+        got, mem = run(0x32000, nib, 0xFF, d, 0x80000 + 1024 * 12)
+        ok = got[6] == mem[6] == want and got[:6] + got[7:] == [0xFF] * 23
+        say("NIBBLE %02X: %02X written over FF reads %02X%s" % (
+            nib, d, got[6], "" if ok else ", wrong: expected %02X" % want))
+        bad += not ok
+    say("write modes and nibble enables: %s" % ("as IBM's test expects" if not bad else "%d wrong" % bad))
+    return bad
+
+
+if a.modes:
+    sys.exit(1 if check_modes() else 0)
 pg.reg_write(UC_X86_REG_CS, 0xF000)     # reset vector
 pg.reg_write(UC_X86_REG_IP, 0xFFF0)
 
@@ -178,6 +275,7 @@ def pgc_run(n):
         cs, ip = pg.reg_read(UC_X86_REG_CS), pg.reg_read(UC_X86_REG_IP)
         try:
             pg.emu_start(cs * 16 + ip, 0xFFFFFF, count=k)
+            vram_fix()
         except UcError as e:
             P["dead"] = "%s at %04x:%04x" % (e, pg.reg_read(UC_X86_REG_CS), pg.reg_read(UC_X86_REG_IP))
             say("PGC firmware stopped:", P["dead"])
