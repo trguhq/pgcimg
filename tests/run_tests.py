@@ -511,6 +511,10 @@ def simulated_boards_rest(base, big, q8, pal3):
 def firmware(roms, exe):
     """The DOS program on an emulated PC with IBM's PGC firmware."""
     tool = os.path.join(HERE, "ibmpgc.py")
+    p = subprocess.run([sys.executable, "-I", tool, "--roms", roms, "--modes"],
+                       cwd=T, capture_output=True, text=True)
+    report(p.returncode == 0 and "as IBM's test expects" in p.stdout,
+           "firmware model: write modes, nibble enables", "ibm", "", p.stdout + p.stderr)
     pic = testimage(96, 72)
     pic.save(os.path.join(T, "SMALL.BMP"))
     big = testimage(200, 150)

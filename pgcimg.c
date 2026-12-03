@@ -42,7 +42,7 @@ typedef unsigned long u32;
 /* Major.minor.patch: the patch number goes up with every pushed code
  * change, and after 99 the minor number goes up instead (0.1.99 is
  * followed by 0.2.0). */
-#define VERSION "0.1.18"
+#define VERSION "0.1.19"
 
 #define MAXSCR 2048             /* the largest screen side handled */
 #define MAXW 16000U             /* widest picture: an RGB row fits 64 KB */
@@ -3123,8 +3123,8 @@ int main(int argc, char **argv)
         say("pgcimg: %s: %s\n", name, err);
         if (board == NONE && pgc_nowrite)
             say("A byte written at %04X:0308 did not read back.  Turn off BIOS shadowing\n"
-                "and caching of C0000-C7FFF, and keep memory managers off it (for\n"
-                "EMM386: X=C600-C67F).  A board left stuck by another program\n"
+                "and caching of C0000-C7FFF, and keep memory managers off C6000-C7FFF\n"
+                "(for EMM386: X=C600-C7FF).  A board left stuck by another program\n"
                 "needs the PC switched off and on.\n", pgc_nowrite);
         else if (board == NONE && !quit)
             say("Looked for a LIB Shell board at C600h (or $PG1281) and a PGC "

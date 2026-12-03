@@ -40,7 +40,13 @@ The ROMs are IBM copyright and are not included: `6137323.u44` (CRC32
 - **The PGC's 8088** runs the 1984 firmware and shares its 2 KB RAM with the
   PC at C6000h.
 
-The tests run `pgcimg.exe` on it 24 times. Each run must also hand the board
+First, `--modes` checks the model itself against IBM's display memory test.
+The PGC's 8088 writes pel 6 of a line in write modes 1, 2, 3, 5, 9 and 13, at
+both MODE addresses (32000h and 32020h, plus twice the mode). Pels 4-7, 4-6,
+6-7, 0-19, 0-7 and 4-19 must change. With the high or the low nibble write
+disabled, 55h written over FFh must read back 5Fh or F5h.
+
+The tests then run `pgcimg.exe` on it 24 times. Each run must also hand the board
 exactly the command bytes PGCIMG meant, without writing over any it has not
 run yet (the tool checks both), and the board must report no errors:
 
