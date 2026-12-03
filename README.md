@@ -38,8 +38,8 @@ at power-up, without switching the PC off.
 
 ## Download
 
-[downloads/pgcimg-0.1.18.zip](downloads/pgcimg-0.1.18.zip) holds `pgcimg.exe`
-0.1.18, built with OpenWatcom as described under [Building](#building), and
+[downloads/pgcimg-0.1.19.zip](downloads/pgcimg-0.1.19.zip) holds `pgcimg.exe`
+0.1.19, built with OpenWatcom as described under [Building](#building), and
 the license. Unzip it on the DOS machine (PKUNZIP 2.04g or later, or any
 unzip) and run `pgcimg`.
 
