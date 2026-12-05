@@ -264,6 +264,12 @@ code.
 - **Matrox's PG-Series Windows 3.1 display drivers** (No. 1434-100, 1993),
   from the same [Matrox software](https://archive.org/details/matrox-pg-series)
   collection, examined by disassembly for how they use the board.
+- **AutoCAD Release 10's display drivers** (Autodesk, 1989): `DSPGC.DRV`,
+  `DS1024.DRV`, `DSVRTH.DRV` and `DSVERT.DRV`, examined by disassembly for
+  how they drive the IBM PGC, HP 82960, Matrox PG-640, VMI Image Manager 1024
+  and Verticom boards (see Driver analysis under [Hardware](hardware.md)).
+  PGCIMG's Image Manager support follows `DS1024.DRV`: the type byte at 3FAh
+  and `LUTX` colours.
 - **Inflate** decodes Huffman codes by the method of Mark Adler's `puff.c`
   (zlib distribution). It follows RFC 1950/1951 and the PNG specification.
 - **JPEG** follows ITU-T T.81 and JFIF. The IDCT is the Arai–Agui–Nakajima
