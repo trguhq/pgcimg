@@ -9,6 +9,10 @@
  *   SIM=ibm      IBM PGC: board type 3, LUT with 4 bits a primary
  *   SIM=matrox   Matrox PG-640A in PGC mode: answers FLAGRD 30, takes LUTX
  *   SIM=pg1280   Matrox PG-1280 in PGC mode: 1280 x 1024
+ *   SIM=vmi      VMI Image Manager 1024: type 2 at 3FAh, 1024 x 800, takes
+ *                LUTX; 3 at 3F8h as if copying IBM, but no IBM self-test
+ *                results; answers neither FLAGRD 21 nor FLAGRD 30
+ *   SIM=vmi640   the same in its 640 x 480 mode (type 6), with 0 at 3F8h
  *   SIM=ls       Matrox PG Series 1 with the LIB Shell, 8-bit DAC
  *   SIM=ls4      the same with a 4-bit DAC
  *   SIM=none     no board
@@ -39,7 +43,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { NONE, IBM, MATROX, PG1280, LS, LS4 };
+enum { NONE, IBM, MATROX, PG1280, LS, LS4, VMI, VMI640 };
 static int kind = -1;
 static unsigned seg_here = 0xC600, cur;
 static unsigned char mem[0x400];        /* the PGC communication area */
@@ -65,7 +69,8 @@ static void init(void)
     if (kind >= 0) return;
     s = getenv("SIM");
     kind = !s ? IBM : !strcmp(s, "matrox") ? MATROX : !strcmp(s, "pg1280") ? PG1280 :
-           !strcmp(s, "ls") ? LS : !strcmp(s, "ls4") ? LS4 : !strcmp(s, "none") ? NONE : IBM;
+           !strcmp(s, "ls") ? LS : !strcmp(s, "ls4") ? LS4 : !strcmp(s, "none") ? NONE :
+           !strcmp(s, "vmi") ? VMI : !strcmp(s, "vmi640") ? VMI640 : IBM;
     if ((s = getenv("SIMSEG"))) seg_here = strtoul(s, 0, 16);
     if ((s = getenv("SIMSLOW"))) slow = atoi(s);
     if ((s = getenv("SIMWARM"))) warm_ok = atoi(s);
@@ -75,11 +80,14 @@ static void init(void)
     if ((s = getenv("SIMNODISP"))) nodisp = atoi(s);
     out = getenv("SIMOUT");
     if (kind == PG1280 || kind == LS || kind == LS4) { W = 1280; H = 1024; }
+    if (kind == VMI) { W = 1024; H = 800; }
     fb = calloc(W, H);
     memset(mem, 0, sizeof mem);
     if (kind == IBM) { mem[0x3F8] = 3; mem[0x3F9] = 1; mem[0x30C] = mem[0x30D] = 1; }
     if (kind == MATROX) mem[0x3F8] = 2;
     if (kind == PG1280) mem[0x3F8] = 0;
+    if (kind == VMI) { mem[0x3F8] = 3; mem[0x3FA] = 2; }
+    if (kind == VMI640) { mem[0x3F8] = 0; mem[0x3FA] = 6; }
     /* ring pointers left by an earlier program */
     mem[0x300] = 0x37; mem[0x301] = 0x37; mem[0x302] = 5; mem[0x303] = 2;
     mem[0x304] = 9; mem[0x305] = 7;
@@ -134,7 +142,8 @@ static unsigned i16(unsigned o) { return cmd[o] | cmd[o + 1] << 8; }
 static int pgc_exec(void)
 {
     unsigned op = cmd[0], i, x1, x2, line, n, x, p;
-    int matrox = kind != IBM;
+    int matrox = kind == MATROX || kind == PG1280;
+    int vmi = kind == VMI || kind == VMI640;
     if (!hexmode) {             /* ASCII mode: only CX and CA are accepted */
         if (clen < 3) return 0;
         if (cmd[0] == 'C' && cmd[1] == 'X' && cmd[2] == ' ') hexmode = 1;
@@ -157,8 +166,10 @@ static int pgc_exec(void)
         switch (cmd[1]) {
         case 4: reply(color); break;
         case 5: reply(display); break;
-        case 21: reply(0); reply(0); reply((W - 1) & 255); reply((W - 1) >> 8);
-                 reply(0); reply(0); reply((H - 1) & 255); reply((H - 1) >> 8); break;
+        case 21:
+            if (vmi) { problem("FLAGRD 21 sent to a VMI board"); error_code(1); break; }
+            reply(0); reply(0); reply((W - 1) & 255); reply((W - 1) >> 8);
+            reply(0); reply(0); reply((H - 1) & 255); reply((H - 1) >> 8); break;
         case 30: if (matrox) reply(0); else error_code(1); break;
         default: problem("unknown FLAGRD");
         }
@@ -171,10 +182,11 @@ static int pgc_exec(void)
     case 0xEE:                                          /* LUT */
         if (clen < 5) return 0;
         if (cmd[2] > 15 || cmd[3] > 15 || cmd[4] > 15) problem("LUT value > 15");
+        if (vmi) problem("LUT (4 bits) sent to a VMI board instead of LUTX");
         put_lut(cmd[1], cmd[2], cmd[3], cmd[4], 1); return 1;
     case 0xE6:                                          /* LUTX */
         if (clen < 5) return 0;
-        if (!matrox) problem("LUTX sent to IBM PGC");
+        if (!matrox && !vmi) problem("LUTX sent to IBM PGC");
         put_lut(cmd[1], cmd[2], cmd[3], cmd[4], 0); return 1;
     case 0x0F:                                          /* CLEARS */
         if (clen < 2) return 0;
@@ -394,7 +406,7 @@ int getch(void) { return 13; }
 
 static void report(void)
 {
-    if (kind == IBM || kind == MATROX || kind == PG1280) {
+    if (kind == IBM || kind == MATROX || kind == PG1280 || kind == VMI || kind == VMI640) {
         if (hexmode) problem("board left in hex mode");
         if (display != 1) problem("display not restored");
     }

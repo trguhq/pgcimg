@@ -5,7 +5,7 @@ The tests run on a PC host (Linux or similar) and live in `tests`:
 | File | What it is |
 | --- | --- |
 | `run_tests.py` | Builds `pgcimg.c` with gcc against simulated boards, makes test pictures, shows them and compares the screens. |
-| `simboard.c` | The simulated boards: IBM PGC (4-bit LUT), Matrox PG-640A and PG-1280 in PGC mode, LIB Shell boards with 8- and 4-bit DACs. |
+| `simboard.c` | The simulated boards: IBM PGC (4-bit LUT), Matrox PG-640A and PG-1280 in PGC mode, the VMI Image Manager 1024 in both its modes, LIB Shell boards with 8- and 4-bit DACs. |
 | `ibmpgc.py` | Runs a DOS program on an emulated PC whose PGC runs IBM's own firmware. |
 
 ```bash

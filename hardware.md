@@ -71,8 +71,10 @@ PGC (see Credits).
   - The board type counts as IBM's whenever IBM's self-test results
     (A5 5A 55 AA at 3FBh) are there, so that a misread type does not send
     IBM's firmware commands meant for Matrox boards.
-  - The IBM PGC's screen size is fixed at 640 × 480. Other boards are asked
-    twice, since a wrong size would put the whole picture off the screen.
+  - The IBM PGC's screen size is fixed at 640 × 480, and the VMI Image
+    Manager 1024's comes from its type byte at 3FAh (see Driver analysis).
+    Other boards are asked twice, since a wrong size would put the whole
+    picture off the screen.
 - `-v` reports the writes that had to be repeated ("bus retries"), the
   pointers misread, the final spacing, the share of writes checked lightly,
   and the time taken to read and send the picture, with how much of it was
@@ -240,9 +242,10 @@ later work.
 ## Driver analysis
 
 Other programs' drivers for these boards and boards like them, examined by
-disassembly. PGCIMG doesn't use any of this yet. (Matrox's Windows 3.1
-drivers for the PG Series 1 boards are covered under Matrox Lib Shell
-above.)
+disassembly. PGCIMG uses only a little of it: the VMI Image Manager 1024's
+type byte and its `LUTX` colours (see the end of the Image Manager notes).
+(Matrox's Windows 3.1 drivers for the PG Series 1 boards are covered under
+Matrox Lib Shell above.)
 
 ### AutoCAD Release 10
 
@@ -394,6 +397,21 @@ areas, then `DISPLA 0`. Every command the driver sends (VMI's own are marked
 | E9 | `PRMFIL` | 0 or 1 (1 byte) | filled shapes (1) or outlines (0) |
 | EA | `LINPAT` | pattern (2 bytes) | FFFFh solid; 3333h for highlighted lines |
 | EB | `LINFUN` | 0 or 1 (1 byte) | 0 for drawing; 1 (XOR, presumably) for rubber-band lines, blips and the menu highlight |
+
+**What PGCIMG takes from this** (from 0.1.20). PGCIMG drives the Image
+Manager like any other PGC-compatible board: through IBM's command ring,
+with 330h left as it is, and reading IBM's reply ring for `FLAGRD` and
+`LUTSAV`. From the driver it takes only the type byte and `LUTX`. A board
+that is neither IBM's (no self-test results at 3FBh) nor Matrox's (no
+answer to `FLAGRD 30`), and has 2 or 6 at 3FAh, counts as an Image
+Manager. It gets `LUTX` colours at 8 bits a primary, and the screen size
+its type byte gives, instead of being asked with `FLAGRD 21`. No command PGCIMG sends
+has a 4-byte coordinate (`IMAGEW`'s row and columns are 2 bytes on every
+board), so the Image Manager's 2-byte coordinates make no difference.
+Whether the board takes commands through IBM's ring and answers through
+IBM's reply ring, as PGCIMG needs, is still unknown: if it doesn't, PGCIMG
+doesn't find it. `pgcimg -d` shows the type byte at 3FAh and the bytes at
+330h–331h.
 
 #### Verticom H-series: H16 and H256 (`DSVRTH.DRV`)
 

@@ -35,7 +35,8 @@ BAYER = [0, 32, 8, 40, 2, 34, 10, 42, 48, 16, 56, 24, 50, 18, 58, 26,
          15, 47, 7, 39, 13, 45, 5, 37, 63, 31, 55, 23, 61, 29, 53, 21]
 # screen width, height and LUT bits of each simulated board
 SCREENS = {"ibm": (640, 480, 4), "matrox": (640, 480, 8), "pg1280": (1280, 1024, 8),
-           "ls": (1280, 1024, 8), "ls4": (1280, 1024, 4)}
+           "ls": (1280, 1024, 8), "ls4": (1280, 1024, 4), "vmi": (1024, 800, 8),
+           "vmi640": (640, 480, 8)}
 
 # pgcimg.c's hardware access, redirected to tests/simboard.c
 SIM_H = """#define _POSIX_C_SOURCE 200112L
@@ -274,7 +275,7 @@ def simulated_boards():
     pal = q8.getpalette()[:768]
     pal += [0] * (768 - len(pal))
     pal3 = [pal[i:i + 3] for i in range(0, 768, 3)]
-    for k in ("ibm", "matrox", "ls", "ls4"):
+    for k in ("ibm", "matrox", "ls", "ls4", "vmi", "vmi640"):
         check("BMP 8-bit palette", k, p, expected(k, 300, 200, "index", pixels(q8), pal3))
     check("BMP 8-bit palette -g", "matrox", p, expected("matrox", 300, 200, "index", pixels(q8), pal3, gray=True), "-g")
 
@@ -292,7 +293,7 @@ def simulated_boards():
 
     p = os.path.join(T, "rgb24.bmp")
     big.save(p)
-    for k in ("ibm", "matrox", "pg1280", "ls"):
+    for k in ("ibm", "matrox", "pg1280", "ls", "vmi"):
         check("BMP 24-bit 1000x700", k, p, expected(k, 1000, 700, "rgb", pixels(big)))
     check("BMP 24-bit crop", "matrox", p, expected("matrox", 1000, 700, "rgb", pixels(big), crop=True), "-c")
     check("BMP 24-bit gray nodither", "ibm", p, expected("ibm", 1000, 700, "rgb", pixels(big), gray=True, nodither=True), "-g", "-n")
@@ -483,6 +484,8 @@ def simulated_boards_rest(base, big, q8, pal3):
     for extra, want in (({"SIM": "ibm", "SIMSEG": "C640"}, "IBM PGC at C640"),
                         ({"SIM": "matrox"}, "Matrox PG-640A (PGC) at C600"),
                         ({"SIM": "pg1280"}, "Matrox PG-1280 (PGC) at C600:0000, 1280x1024, 8-bit"),
+                        ({"SIM": "vmi"}, "VMI Image Manager 1024 at C600:0000, 1024x800, 8-bit"),
+                        ({"SIM": "vmi640", "SIMSEG": "C640"}, "VMI Image Manager 1024 at C640:0000, 640x480, 8-bit"),
                         ({"SIM": "ls", "SIMSEG": "CE00", "PG1281": "0xCE00"}, "LIB Shell) at CE00"),
                         ({"SIM": "ls4"}, "1280x1024, 4-bit LUT"),
                         ({"SIM": "ibm", "SIMSLOW": "0"}, "no board found"),

@@ -5,8 +5,9 @@
  * Copyright (c) 2026 trguhq.  MIT License: see LICENSE.
  *
  * Boards:
- *   - IBM PGC and PGC-compatible Matrox boards (PG-640, PG-640A, PG-1280,
- *     SM-640), through the PGC communication area at C6000h or C6400h;
+ *   - IBM PGC and PGC-compatible boards (Matrox PG-640, PG-640A, PG-1280,
+ *     SM-640; VMI Image Manager 1024), through the PGC communication area
+ *     at C6000h or C6400h;
  *   - Matrox PG Series 1 boards running the LIB Shell (PG-641, PG-1024,
  *     PG-1281, PG2-1281), at C600h or the segment in the PG1281
  *     environment variable.
@@ -42,7 +43,7 @@ typedef unsigned long u32;
 /* Major.minor.patch: the patch number goes up with every pushed code
  * change, and after 99 the minor number goes up instead (0.1.99 is
  * followed by 0.2.0). */
-#define VERSION "0.1.19"
+#define VERSION "0.1.20"
 
 #define MAXSCR 2048             /* the largest screen side handled */
 #define MAXW 16000U             /* widest picture: an RGB row fits 64 KB */
@@ -229,7 +230,7 @@ static int wait_over(unsigned ticks)
 
 /* What was found. */
 #define NONE     0
-#define PGC      1              /* IBM PGC or a PGC-compatible Matrox board */
+#define PGC      1              /* IBM PGC or a PGC-compatible board */
 #define LIBSHELL 2              /* Matrox board running the LIB Shell */
 static int board = NONE;
 static const char *board_name = "";
@@ -271,6 +272,7 @@ static const char *err;         /* what went wrong, if anything */
 #define P_DISP    0x30C         /* IBM PGC: the display shown (1: emulator, */
 #define P_DISP_OK 0x30D         /* 0: picture), and the firmware's own note */
 #define P_TYPE    0x3F8         /* board type (below) */
+#define P_VMI     0x3FA         /* VMI Image Manager 1024: its type byte */
 
 /* The host keeps its own copy of each pointer it owns, and checks each
  * one the board owns before believing it. */
@@ -283,6 +285,8 @@ static unsigned rep_due;        /* replies asked for and not read yet */
 static unsigned pgc_room;       /* command bytes known to be free */
 static unsigned pgc_limit;      /* ticks to wait for room or a reply */
 static int pgc_matrox;          /* takes Matrox's LUTX */
+static int pgc_vmi;             /* VMI Image Manager 1024: 2 (1024 x 800)
+                                 * or 6 (640 x 480); takes LUTX too */
 static int pgc_ibm;             /* an IBM PGC (see P_DISP) */
 static u8 pgc_erren;            /* error enable flag found at startup */
 static int pgc_showing;         /* DISPLA 0 sent: the board's picture is on */
@@ -997,7 +1001,8 @@ static int pgc_open(void)
         "Matrox PG-640A (PGC)", "Matrox (PGC)", "Matrox SM-640 (PGC)"
     };
     u8 b[8], b2[8];
-    unsigned type, x1, x2, y1, y2;
+    unsigned type, x1, x2, y1, y2, vmi;
+    int ibm_tests;
 
     if (!pgc_try(0xC600) && (quit || !pgc_try(0xC640)))
         return 0;
@@ -1007,8 +1012,9 @@ static int pgc_open(void)
      * and 4 (SM-640).  Only Matrox firmware answers FLAGRD 30; a board
      * without that flag answers only the FLAGRD 4 after it. */
     type = pgc_steady(P_TYPE);
-    if (pgc_steady(0x3FB) == 0xA5 && pgc_steady(0x3FC) == 0x5A &&
-        pgc_steady(0x3FD) == 0x55 && pgc_steady(0x3FE) == 0xAA)
+    ibm_tests = pgc_steady(0x3FB) == 0xA5 && pgc_steady(0x3FC) == 0x5A &&
+                pgc_steady(0x3FD) == 0x55 && pgc_steady(0x3FE) == 0xAA;
+    if (ibm_tests)
         type = 3;               /* IBM's self-test results are there */
     if (type != 3) {
         pgc_put(0x51);
@@ -1018,13 +1024,30 @@ static int pgc_open(void)
         else
             pgc_discard();
     }
-    pgc_ibm = type == 3 && !pgc_matrox;
+    /* The VMI Image Manager 1024 has a type byte of its own at 3FAh: 2
+     * for its 1024 x 800 mode, 6 for 640 x 480 (VMI's driver for AutoCAD
+     * Release 10 reads it).  Only a board that is neither IBM's nor
+     * Matrox's is asked, whatever its byte at 3F8h says (a VMI board may
+     * copy IBM's 3); the IBM PGC has 0 at 3FAh. */
+    if (!ibm_tests && !pgc_matrox) {
+        vmi = pgc_steady(P_VMI);
+        if (vmi == 2 || vmi == 6)
+            pgc_vmi = vmi;
+    }
+    pgc_ibm = type == 3 && !pgc_matrox && !pgc_vmi;
     board_name = pgc_matrox ? names[type < 5 ? type : 3]
+               : pgc_vmi ? "VMI Image Manager 1024"
                : type == 3 ? "IBM PGC" : "PGC-compatible";
-    dac8 = pgc_matrox;          /* LUTX sets 8-bit LUT entries */
+    dac8 = pgc_matrox || pgc_vmi;       /* LUTX sets 8-bit LUT entries */
     board_err = first_err = 0;
     err_count = 0;
     note("  board type %u: %s\n", type, board_name);
+    if (pgc_vmi) {
+        /* (VMI's driver sets 330h to 1 and sends its commands another
+         * way; PGCIMG uses the command ring and leaves 330h alone.) */
+        note("  VMI type %u at 3FAh\n", pgc_vmi);
+        note_bytes("330-331", 0x330, 2);
+    }
 
     /* FLAGRD 5: the display shown now, to restore it at the end.  Then
      * RESETF sets the viewport to the whole screen. */
@@ -1037,11 +1060,15 @@ static int pgc_open(void)
     if (pgc_display > 1)        /* (only 0 and 1 exist) */
         pgc_display = 1;
     pgc_put(0x04);
-    /* The IBM PGC's screen is 640 x 480.  Other boards are asked: FLAGRD
-     * 21 reads the viewport as x1 x2 y1 y2, twice, since a wrong screen
-     * size would put the whole picture outside the screen.  Anything odd
-     * keeps 640 x 480. */
-    if (type != 3) {
+    /* The IBM PGC's screen is 640 x 480.  The VMI board's comes from its
+     * type byte, as in VMI's driver.  Other boards are asked: FLAGRD 21
+     * reads the viewport as x1 x2 y1 y2, twice, since a wrong screen size
+     * would put the whole picture outside the screen.  Anything odd keeps
+     * 640 x 480. */
+    if (pgc_vmi) {
+        scr_w = pgc_vmi == 2 ? 1024 : 640;
+        scr_h = pgc_vmi == 2 ? 800 : 480;
+    } else if (type != 3) {
         if (!pgc_flagrd(21, b, 8, pgc_limit) ||
             !pgc_flagrd(21, b2, 8, pgc_limit)) {
             note("  no answer to FLAGRD 21\n");
@@ -1067,12 +1094,13 @@ static int pgc_open(void)
 }
 
 /* 256 palette entries, 8 bits a primary.  LUTX (E6h) keeps all 8 bits
- * on a Matrox board; the IBM PGC's LUT (EEh) takes 4 bits a primary. */
+ * on a Matrox board or a VMI Image Manager 1024 (VMI's driver loads its
+ * LUT with it); the IBM PGC's LUT (EEh) takes 4 bits a primary. */
 static void pgc_lut(const u8 *pal)
 {
     unsigned i;
     for (i = 0; i < 256; ++i, pal += 3) {
-        if (pgc_matrox) {
+        if (pgc_matrox || pgc_vmi) {
             pgc_put(0xE6);
             pgc_put(i);
             pgc_put(pal[0]);
@@ -2981,7 +3009,8 @@ static int reset_pgc(void)
 
 static void usage(void)
 {
-    puts("PGCIMG " VERSION " - show BMP, PNG and JPEG pictures on an IBM PGC or a Matrox PG board\n"
+    puts("PGCIMG " VERSION " - show BMP, PNG and JPEG pictures on an IBM PGC, a Matrox PG board\n"
+         "or another PGC-compatible board\n"
          "\n"
          "usage: PGCIMG [-c] [-g] [-n] [-v] [-d] picture\n"
          "       PGCIMG -r\n"

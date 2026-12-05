@@ -1,7 +1,8 @@
 # PGCIMG
 
 PGCIMG is an MS-DOS program that shows BMP, PNG and JPEG pictures on an IBM
-Professional Graphics Controller (PGC) or a Matrox PG board. It runs on any PC
+Professional Graphics Controller (PGC), a Matrox PG board or another
+PGC-compatible board such as the VMI Image Manager 1024. It runs on any PC
 from an IBM XT (8088, no FPU, 640 KB) upwards. It is one C source file that
 builds with Borland/Turbo C, Microsoft C and OpenWatcom.
 
@@ -38,8 +39,8 @@ at power-up, without switching the PC off.
 
 ## Download
 
-[downloads/pgcimg-0.1.19.zip](downloads/pgcimg-0.1.19.zip) holds `pgcimg.exe`
-0.1.19, built with OpenWatcom as described under [Building](#building), and
+[downloads/pgcimg-0.1.20.zip](downloads/pgcimg-0.1.20.zip) holds `pgcimg.exe`
+0.1.20, built with OpenWatcom as described under [Building](#building), and
 the license. Unzip it on the DOS machine (PKUNZIP 2.04g or later, or any
 unzip) and run `pgcimg`.
 
@@ -50,6 +51,7 @@ unzip) and run `pgcimg`.
 | IBM PGC | PGC commands at C6000h or C6400h | 640 × 480 | 4 bits a primary |
 | Matrox PG-640, PG-640A, SM-640 | PGC commands at C6000h or C6400h | 640 × 480 | 8 bits a primary |
 | Matrox PG-1280 family | PGC commands at C6000h or C6400h | as the board reports | 8 bits a primary |
+| VMI Image Manager 1024 (untested) | PGC commands at C6000h or C6400h | 1024 × 800 or 640 × 480, from its type byte | 8 bits a primary |
 | Matrox PG-641, PG-1024, PG-1281, PG2-1281 (PG Series 1) | LIB Shell commands at C600h or `PG1281` | as the board reports | as the board reports |
 
 PGCIMG first looks for a LIB Shell board, then for a PGC-compatible board at
@@ -60,7 +62,11 @@ reports (640 × 480 to 2048 × 2048).
   commands, saves its colour table with `LUTSAV`, and writes the picture one row
   at a time with `IMAGEW`, run-length packed. The board type byte at offset 3F8h,
   and whether the firmware answers Matrox's `FLAGRD 30`, tell a Matrox board
-  from an IBM PGC; Matrox boards get 8-bit `LUTX` colours.
+  from an IBM PGC; Matrox boards get 8-bit `LUTX` colours. A board that is
+  neither, with 2 or 6 in its byte at 3FAh, is taken for a VMI Image Manager
+  1024, as VMI's driver for AutoCAD does: it gets `LUTX` colours too, and
+  the screen size that byte gives. Nobody has tried PGCIMG on one yet; a
+  `pgcimg -d` log from one would be welcome.
 - **LIB Shell boards.** The LIB Shell board-side code must already be loaded,
   for example with `c:\pg\ls\pgdown1 c:\pg\ls\ls.out`, as [Matrox's software](https://archive.org/details/matrox-pg-series) describes. If the board is not at C600h, set its segment in the
   environment as for Matrox's own programs, for example `set PG1281=0xCE00`.
