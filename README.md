@@ -8,7 +8,7 @@ builds with Borland/Turbo C, Microsoft C and OpenWatcom.
 PGCIMG aims to expand upon PGCBMP by John Elliott. Taking a fresh start, it
 broadens support to other "PG" clone cards, works with 386-speed computers on
 the IBM PGC which previously did not work, and adds compact .JPEG and .PNG support
-to the .BMP. No C bindings for LibShell are need, the opcodes are sent directly
+to the .BMP. No C bindings for LibShell are needed, the opcodes are sent directly
 to the boards without the library being linked.
 
 This is a preliminary release made with AI coding. It has been tested on real
