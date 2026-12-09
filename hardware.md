@@ -530,8 +530,8 @@ In short:
   three `NOP`s.
 - **Both ROMs load and run a program from the PC.** Anything can be loaded
   that way, so a program other than VERT.COM could drive either board.
-- **The boards have no jumpers,** and the ROMs read no switches or other
-  settings. Neither ROM emulates the PGC either: see
+- **The boards have no jumpers or DIP switches,** and the ROMs read no
+  other settings. Neither ROM emulates the PGC either: see
   [Switches, jumpers and PGC compatibility](#switches-jumpers-and-pgc-compatibility).
 - **The two boards differ more than their names suggest.** Their memory
   maps, display controllers, colour tables and host protocols all differ.
@@ -837,16 +837,15 @@ at 1666h–1669h, both in ROM.
 
 #### Switches, jumpers and PGC compatibility
 
-- **The boards have no jumpers, and the ROMs read no switches or other
-  settings.** The PC-side addresses (BC000h, 3D8h, 3DAh, and whatever
-  answers at C6000h) are therefore fixed, unless the board has a switch
-  that only its PC-side logic sees.
+- **The boards have no jumpers or DIP switches, and the ROMs read no
+  other settings.** The PC-side addresses (BC000h, 3D8h, 3DAh, and whatever
+  answers at C6000h) are therefore fixed.
 - **The inputs the ROMs can't explain:**
   - on the M-16, bits 1–3 of 100015h, which the power-on test allows to be
     anything and nothing else reads;
   - on the M-16E, bit 1 of A0005h, which picks the text emulation's
-    vertical adjust: 1 line or 4. With no jumpers on the board, it may be
-    something the PC sets, such as a bit of its 3D8h.
+    vertical adjust: 1 line or 4. With no jumpers or switches on the
+    board, it may be something the PC sets, such as a bit of its 3D8h.
 - **16 or 256 colours.** The M-16's ROM 2.1 is 4 bits a pel throughout:
   nothing in it selects 8. The M-16E's ROM finds the M-256E's extra planes
   by testing them, so it depends on what is fitted, not on a setting.
