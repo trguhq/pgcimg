@@ -4,8 +4,10 @@
 #   Borland C++:           make            (Turbo C: make -DTCC)
 #   Microsoft C 6 and up:  nmake
 #
-# Each compiles and links pgcimg.c in one step.  For other makes, or for
-# Microsoft C 5.1, type the compiler line by hand (see README.md).
+# Each compiles and links pgcimg.c in one step; it includes vert68k.h, the
+# program PGCIMG loads into Verticom boards (made from m68k/vert.s by
+# m68k/build.sh).  For other makes, or for Microsoft C 5.1, type the
+# compiler line by hand (see README.md).
 
 !ifdef __MAKEOPTS__
 # OpenWatcom WMAKE.  -0: 8086 code, -mc: compact model, -os: small code,
@@ -29,7 +31,7 @@ CFLAGS = /AC /Os /Gs
 !endif
 !endif
 
-pgcimg.exe: pgcimg.c
+pgcimg.exe: pgcimg.c vert68k.h
 	$(CC) $(CFLAGS) pgcimg.c
 
 clean:

@@ -8,5 +8,8 @@ pgc_roms/
 *.u25
 *.u43
 *.u44
+# So are the Verticom ROMs used by tests/verticom.py (Verticom's)
+verticom_roms/
+M-16*.bin
 # Python bytecode from the tests
 __pycache__/

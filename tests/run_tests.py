@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """PGCIMG tests on a PC host.
 
-    python3 tests/run_tests.py [--roms DIR --exe PGCIMG.EXE] [--keep]
+    python3 tests/run_tests.py [--roms DIR] [--vroms DIR] [--exe PGCIMG.EXE] [--keep]
 
 Builds pgcimg.c with gcc against the simulated boards in tests/simboard.c,
 generates test pictures (BMP, PNG and JPEG variants, written here, by
@@ -13,7 +13,9 @@ board addresses and boards that do not answer.
 
 With --roms (the IBM PGC firmware, see tests/ibmpgc.py) and --exe (a DOS
 build of PGCIMG), it also runs the DOS program on an emulated PC whose PGC
-runs IBM's own firmware (pip install unicorn).
+runs IBM's own firmware (pip install unicorn).  With --vroms (the Verticom
+M-16 and M-16E ROMs, see tests/verticom.py) and --exe, it runs it on an
+emulated PC whose Verticom board runs its own ROM.
 
 Needs Python 3 with Pillow, and gcc.  Everything is built and written in a
 temporary directory.
@@ -33,10 +35,12 @@ BAYER = [0, 32, 8, 40, 2, 34, 10, 42, 48, 16, 56, 24, 50, 18, 58, 26,
          12, 44, 4, 36, 14, 46, 6, 38, 60, 28, 52, 20, 62, 30, 54, 22,
          3, 35, 11, 43, 1, 33, 9, 41, 51, 19, 59, 27, 49, 17, 57, 25,
          15, 47, 7, 39, 13, 45, 5, 37, 63, 31, 55, 23, 61, 29, 53, 21]
-# screen width, height and LUT bits of each simulated board
+# screen width, height and LUT bits of each simulated board (and, for the
+# boards with 16 colours, the number of colours)
 SCREENS = {"ibm": (640, 480, 4), "matrox": (640, 480, 8), "pg1280": (1280, 1024, 8),
            "ls": (1280, 1024, 8), "ls4": (1280, 1024, 4), "vmi": (1024, 800, 8),
-           "vmi640": (640, 480, 8)}
+           "vmi640": (640, 480, 8), "m16": (640, 480, 4, 16), "m16e": (640, 480, 6, 16),
+           "m256e": (640, 480, 6)}
 
 # pgcimg.c's hardware access, redirected to tests/simboard.c
 SIM_H = """#define _POSIX_C_SOURCE 200112L
@@ -48,6 +52,9 @@ void sim_wr16(unsigned o, unsigned v);
 void sim_setwin(unsigned seg);
 unsigned sim_tick(void);
 unsigned sim_port61(void);
+unsigned sim_in(unsigned port);
+void sim_out(unsigned port, unsigned v);
+unsigned sim_crtmode(void);
 #define SETWIN(seg) sim_setwin(seg)
 #define PEEKB(o) sim_rd8(o)
 #define POKEB(o, v) sim_wr8((o), (v))
@@ -56,6 +63,9 @@ unsigned sim_port61(void);
 #define BIOSTICK() ((unsigned char)sim_tick())
 #define BIOSTICKS() ((unsigned long)sim_tick())
 #define PORT61() sim_port61()
+#define PORT_IN(p) sim_in(p)
+#define PORT_OUT(p, v) sim_out((p), (v))
+#define BIOS_CRTMODE() ((unsigned char)sim_crtmode())
 """
 
 
@@ -94,33 +104,46 @@ def luma(r, g, b):
     return (r * 77 + g * 150 + b * 29) >> 8
 
 
-def expected(kind, w, h, fmt, rows, pal=None, crop=False, gray=False, nodither=False):
+def expected(kind, w, h, fmt, rows, pal=None, crop=False, gray=False, nodither=False, pal_n=256):
     """The screen of board kind after showing a w x h picture.
 
-    fmt is "index" (rows of palette indices, pal its 256 colours), "gray"
-    (rows of grey levels) or "rgb" (rows of (r, g, b)): what the decoder
-    delivers.  The rest follows PGCIMG's scaling, LUT and ordered dither.
+    fmt is "index" (rows of palette indices, pal its 256 colours, of
+    which the file has pal_n), "gray" (rows of grey levels) or "rgb"
+    (rows of (r, g, b)): what the decoder delivers.  The rest follows
+    PGCIMG's scaling, LUT and ordered dither.
     """
-    sw_, sh_, dac = SCREENS[kind]
+    sw_, sh_, dac = SCREENS[kind][:3]
+    colours = SCREENS[kind][3] if len(SCREENS[kind]) > 3 else 256
+    if fmt == "index" and colours < 256 and pal_n > colours:
+        # a board with 16 colours dithers a larger palette's colours
+        rows = [[tuple(pal[i]) for i in r] for r in rows]
+        fmt = "rgb"
     if fmt == "index":
         lut = [tuple(p) for p in pal]
         if gray:
             lut = [(luma(*p),) * 3 for p in lut]
         mode = "index"
     elif fmt == "gray" or gray:
-        n = 256 if dac == 8 else 16
+        n = 256 if dac >= 6 and colours == 256 or dac == 8 else 16
         lv, fr = levels(n)
         lut = [((i * (255 // (n - 1))),) * 3 if i < n else (0, 0, 0) for i in range(256)]
         mode = "gray"
+    elif colours < 256:
+        lv2, fr2 = levels(2)
+        lv, fr = levels(4)
+        lut = [(i // 8 * 255, i // 2 % 4 * 85, i % 2 * 255) if i < 16 else (0, 0, 0) for i in range(256)]
+        mode = "cube16"
     else:
         lv, fr = levels(6)
         lut = [(i // 36 * 51, i // 6 % 6 * 51, i % 6 * 51) if i < 216 else (0, 0, 0) for i in range(256)]
         mode = "cube"
     if dac == 4:
         lut = [tuple((c >> 4) * 17 for c in p) for p in lut]
+    elif dac == 6:
+        lut = [tuple((c >> 2) << 2 | c >> 6 for c in p) for p in lut]
     bg = 0                              # the background: black, or for a
     if fmt == "index":                  # palette, its darkest entry
-        src = [(luma(*p),) * 3 if gray else tuple(p) for p in pal]
+        src = [(luma(*p),) * 3 if gray else tuple(p) for p in pal][:colours]
         bg = min(range(len(src)), key=lambda i: (sum(src[i]), i))
     num, den = 1, 1
     if not crop and (w > sw_ or h > sh_):
@@ -148,6 +171,9 @@ def expected(kind, w, h, fmt, rows, pal=None, crop=False, gray=False, nodither=F
             elif mode == "gray":
                 v = luma(*p) if fmt == "rgb" else p
                 out.append(lv[v] + (fr[v] > dd))
+            elif mode == "cube16":
+                r, g, b = p
+                out.append((lv2[r] + (fr2[r] > dd)) * 8 + (lv[g] + (fr[g] > dd)) * 2 + lv2[b] + (fr2[b] > dd))
             else:
                 r, g, b = p
                 out.append((lv[r] + (fr[r] > dd)) * 36 + (lv[g] + (fr[g] > dd)) * 6 + lv[b] + (fr[b] > dd))
@@ -592,19 +618,116 @@ def firmware(roms, exe):
         report(ok, name, "ibm", note, msg)
 
 
+def verticom_boards():
+    """The Verticom M-series boards, modelled in tests/simboard.c."""
+    base = testimage(300, 200)
+    big = testimage(1000, 700)
+    p8 = os.path.join(T, "vt_pal8.bmp")
+    q8 = base.quantize(200)
+    q8.save(p8)
+    ncol = struct.unpack("<I", open(p8, "rb").read()[46:50])[0] or 256
+    pal = q8.getpalette()[:768]
+    pal += [0] * (768 - len(pal))
+    pal3 = [pal[i:i + 3] for i in range(0, 768, 3)]
+    p12 = os.path.join(T, "vt_pal12.png")
+    q12 = base.quantize(12)
+    q12.save(p12)
+    pal12 = q12.getpalette()[:768]
+    pal12 += [0] * (768 - len(pal12))
+    n12 = len(q12.getpalette()) // 3
+    pal12 = [pal12[i:i + 3] for i in range(0, 768, 3)]
+    rgb = os.path.join(T, "vt_rgb.bmp")
+    big.save(rgb)
+    g8 = os.path.join(T, "vt_g8.png")
+    base.convert("L").save(g8)
+    for k in ("m16", "m16e", "m256e"):
+        check("Verticom BMP 8-bit palette", k, p8, expected(k, 300, 200, "index", pixels(q8), pal3, pal_n=ncol))
+        check("Verticom PNG 12-colour palette", k, p12, expected(k, 300, 200, "index", pixels(q12), pal12, pal_n=n12))
+        check("Verticom BMP 24-bit 1000x700", k, rgb, expected(k, 1000, 700, "rgb", pixels(big)))
+        check("Verticom PNG gray 8", k, g8, expected(k, 300, 200, "gray", pixels(base.convert("L"))))
+    check("Verticom palette -g", "m16e", p8, expected("m16e", 300, 200, "index", pixels(q8), pal3, gray=True,
+                                                         pal_n=ncol), "-g")
+    exp = expected("m16", 1000, 700, "rgb", pixels(big))
+    check("Verticom 16-byte mailbox", "m16", rgb, exp, extra={"SIMBOX": "16"})
+    check("Verticom 68000 sees 32 of 256 bytes", "m16", rgb, exp, extra={"SIMBOX68": "32"})
+    check("Verticom 16-byte mailbox", "m16e", rgb, expected("m16e", 1000, 700, "rgb", pixels(big)),
+          extra={"SIMBOX": "16"})
+    check("Verticom graphics shown at first", "m256e", rgb, expected("m256e", 1000, 700, "rgb", pixels(big)),
+          extra={"SIMSHOWN": "g"})
+    # Other displays at BC000h and ports 3D8h/3DAh: nothing to find, and
+    # their memory put back.
+    exp = expected("ibm", 300, 200, "index", pixels(q8), pal3)
+    for d in ("cga", "vga"):
+        check("Verticom probe beside a %s" % d.upper(), "ibm", p8, exp, extra={"SIMDISP": d})
+        rc, msg, shot = run("none", p8, extra={"SIMDISP": d})
+        report(rc == 1 and "no board found" in msg and "problems 0" in msg and "VERT.COM" not in msg,
+               "Verticom probe, no board, %s" % d.upper(), "none", (msg.strip().splitlines() or [""])[-1], msg)
+    rc, msg, shot = run("m16e", p8, extra={"SIMVERT": "1"})
+    report(rc == 1 and "VERT.COM" in msg, "Verticom with VERT.COM loaded", "m16e",
+           "message given" if "VERT.COM" in msg else "", msg)
+
+
+def verticom_firmware(vroms, exe):
+    """The DOS program on an emulated PC with a Verticom board running its
+    own ROM (tests/verticom.py)."""
+    tool = os.path.join(HERE, "verticom.py")
+    base = testimage(160, 120)
+    base.save(os.path.join(T, "VTRGB.BMP"))
+    q = base.quantize(200)
+    q.save(os.path.join(T, "VTPAL.BMP"))
+    pal = q.getpalette()[:768]
+    pal += [0] * (768 - len(pal))
+    pal3 = [pal[i:i + 3] for i in range(0, 768, 3)]
+    ncol = struct.unpack("<I", open(os.path.join(T, "VTPAL.BMP"), "rb").read()[46:50])[0] or 256
+    base.convert("L").save(os.path.join(T, "VTGREY.PNG"))
+    for k in ("m16", "m16e", "m256e"):
+        exps = {"vtrgb.bmp": expected(k, 160, 120, "rgb", pixels(base)),
+                "vtpal.bmp": expected(k, 160, 120, "index", pixels(q), pal3, pal_n=ncol),
+                "vtgrey.png": expected(k, 160, 120, "gray", pixels(base.convert("L")))}
+        cases = [("picture", [], "vtrgb.bmp"), ("palette picture", [], "vtpal.bmp"),
+                 ("grey picture", [], "vtgrey.png")]
+        if k != "m256e":
+            cases += [("two runs in a row", ["--runs", "2"], "vtrgb.bmp"),
+                      ("16-byte mailbox", ["--mailbox", "16"], "vtrgb.bmp")]
+        if k != "m16":
+            cases += [("graphics shown at first", ["--graphics"], "vtrgb.bmp")]
+        for what, opts, pic in cases:
+            out = os.path.join(T, "vt.ppm")
+            if os.path.exists(out):
+                os.remove(out)
+            p = subprocess.run([sys.executable, "-I", tool, "--roms", vroms, "--board", k, "--out", out] +
+                               opts + [os.path.abspath(exe), "-v", pic],
+                               cwd=T, capture_output=True, text=True)
+            msg = p.stdout + p.stderr
+            runs = int(opts[1]) if opts[:1] == ["--runs"] else 1
+            ok = (p.returncode == 0 and "PROBLEM" not in msg and
+                  all("run %d: exit 0" % r in msg for r in range(1, runs + 1)) and
+                  ("power-on test result 0" in msg if k == "m16" else True))
+            note = ""
+            if ok:
+                frac, worst = compare(pixels(Image.open(out).convert("RGB")), exps[pic])
+                note = "screen mismatch %.4f%%" % (100 * frac)
+                ok = frac == 0
+            report(ok, "Verticom ROM: " + what, k, note, msg)
+
+
 def main():
     global T, EXE
     ap = argparse.ArgumentParser(description="PGCIMG tests on a PC host")
     ap.add_argument("--roms", help="directory with the IBM PGC ROMs (6137323.u44, 6137322.u43)")
     ap.add_argument("--exe", help="a DOS build of PGCIMG, for the firmware tests")
+    ap.add_argument("--vroms", help="directory with the Verticom ROMs (see tests/verticom.py)")
     ap.add_argument("--keep", action="store_true", help="keep the temporary directory")
     a = ap.parse_args()
     T = tempfile.mkdtemp(prefix="pgcimg-test-")
     try:
         EXE = build(T)
         simulated_boards()
+        verticom_boards()
         if a.roms and a.exe:
             firmware(a.roms, a.exe)
+        if a.vroms and a.exe:
+            verticom_firmware(a.vroms, a.exe)
     finally:
         if a.keep:
             print("files in", T)

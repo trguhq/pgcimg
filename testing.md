@@ -5,8 +5,9 @@ The tests run on a PC host (Linux or similar) and live in `tests`:
 | File | What it is |
 | --- | --- |
 | `run_tests.py` | Builds `pgcimg.c` with gcc against simulated boards, makes test pictures, shows them and compares the screens. |
-| `simboard.c` | The simulated boards: IBM PGC (4-bit LUT), Matrox PG-640A and PG-1280 in PGC mode, the VMI Image Manager 1024 in both its modes, LIB Shell boards with 8- and 4-bit DACs. |
+| `simboard.c` | The simulated boards: IBM PGC (4-bit LUT), Matrox PG-640A and PG-1280 in PGC mode, the VMI Image Manager 1024 in both its modes, LIB Shell boards with 8- and 4-bit DACs, and the Verticom M-16, M-16E and M-256E. |
 | `ibmpgc.py` | Runs a DOS program on an emulated PC whose PGC runs IBM's own firmware. |
+| `verticom.py` | Runs a DOS program on an emulated PC whose Verticom board runs its own ROM on an emulated 68000. |
 
 ```bash
 python3 tests/run_tests.py
@@ -21,6 +22,18 @@ covers shrinking, cropping, grey scale, no dithering, the alternate
 addresses, error messages and boards that do not answer. The simulated boards
 check each command PGCIMG sends, and that every wait pauses between polls.
 Everything is built and written in a temporary directory.
+
+The simulated Verticom boards run no 68000 code: they carry out the
+commands of PGCIMG's program (`m68k/vert.s`) and the ROM requests PGCIMG
+uses, and check them byte by byte. The tests show palette, true-colour and
+grey pictures on all three, and also cover:
+
+- a mailbox of only 16 bytes, and a 68000 that sees only 32 of the PC's
+  256 (PGCIMG must measure down until both agree);
+- an M-256E that shows its graphics at the start, not its text emulation;
+- a CGA or a VGA at BC000h and ports 3D8h and 3DAh, with or without a PGC:
+  nothing must be found there, and the display memory must be put back;
+- a board running `VERT.COM`, which PGCIMG must name.
 
 To also run a DOS build on IBM's firmware, install the unicorn CPU emulator
 (`pip install unicorn`). Then give the tests the PGC ROMs and the program:
@@ -95,6 +108,54 @@ To run one case by hand, use the same tool:
 python3 tests/ibmpgc.py --roms pgc_roms --emu --out screen.ppm pgcimg.exe -d picture.bmp
 ```
 
+### The Verticom ROMs
+
+To run the DOS build on the Verticom boards' own firmware, give the tests
+the ROMs as well as the program:
+
+```bash
+python3 tests/run_tests.py --vroms verticom_roms --exe pgcimg.exe
+```
+
+`--roms` and `--vroms` can be given together. The ROMs are Verticom's and
+are not included: `M-16-2.1-even.bin` and `M-16-2.1-odd.bin` (CRC32
+`60873cb3`, `bf764b43`) for the M-16, and `M-16e-even.bin` and
+`M-16e-odd.bin` (`1196cfa1`, `1dbddfb9`) for the M-16E, which also serves
+as the M-256E with 8 bit planes. `.gitignore` keeps `verticom_roms/` and
+these files out of the repository.
+
+`verticom.py` runs the PC as `ibmpgc.py` does, with the BIOS's CGA mode
+byte at 40:65, and the board's 68000 running its ROM from reset. The
+mailbox, the two CGA port bits, the colour tables and the drawing engine
+(position, pel port, fills, clip window) are modelled from the ROMs, so
+the M-16's power-on self-tests all pass, and the emulated board finishes
+them before the PC starts, as a real one does. The run fails if the 68000
+stops, reads past the mailbox, or draws in a way that isn't modelled.
+
+The tests show palette, true-colour and grey pictures on all three boards,
+and on the M-16 and M-16E also two runs in a row and a 16-byte mailbox, and
+on the M-16E and M-256E a board that shows its graphics at the start. The
+screens must be exact, and the M-16's power-on result must be 0.
+
+To run one case by hand:
+
+```bash
+python3 tests/verticom.py --roms verticom_roms --board m16e --out screen.ppm pgcimg.exe -d picture.bmp
+```
+
+The 68000 runs on unicorn, which needs three workarounds, all in
+`verticom.py`:
+
+- **Stopping.** unicorn's own instruction count stops the 68000 in the
+  middle of a block of code and loses its condition flags: the ROM's
+  checksum then fails, and branches go astray. The 68000 is stopped only
+  at the start of a block instead.
+- **`RTE`.** unicorn leaves it to the caller, which pops the 68000's
+  6-byte frame itself. (Its stack pointer must be set after the status
+  register, or unicorn swaps in the other stack.)
+- **`CLR`.** A real 68000 reads before it clears; unicorn only writes. The
+  M-16's pel-stepping self-test counts on the read, which steps the pel
+  port too, so the read is added there.
 The OpenWatcom build of `pgcimg.c` compiles without warnings.
 
 On real hardware, PGCIMG has so far been tried on a 386:
@@ -111,6 +172,10 @@ On real hardware, PGCIMG has so far been tried on a 386:
 
 Still to be confirmed:
 
+- the Verticom M-16, M-16E and M-256E: above all the PC's side, the mailbox
+  at BC000h and the bits of 3D8h and 3DAh (see Verticom M-series firmware
+  under [Hardware](hardware.md), which has a DEBUG session to check them);
+- the VMI Image Manager 1024;
 - the other PGC-compatible Matrox boards, and Matrox's `LUTX` colours;
 - the PG2-1281 and the other LIB Shell boards;
 - an XT, where the spacing should never need to rise;

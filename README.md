@@ -1,10 +1,12 @@
 # PGCIMG
 
 PGCIMG is an MS-DOS program that shows BMP, PNG and JPEG pictures on an IBM
-Professional Graphics Controller (PGC), a Matrox PG board or another
-PGC-compatible board such as the VMI Image Manager 1024. It runs on any PC
-from an IBM XT (8088, no FPU, 640 KB) upwards. It is one C source file that
-builds with Borland/Turbo C, Microsoft C and OpenWatcom.
+Professional Graphics Controller (PGC), a Matrox PG board, another
+PGC-compatible board such as the VMI Image Manager 1024, or a Verticom
+M-16, M-16E or M-256E. It runs on any PC from an IBM XT (8088, no FPU,
+640 KB) upwards. It is one C source file, plus a header that holds a small
+68000 program for the Verticom boards, and builds with Borland/Turbo C,
+Microsoft C and OpenWatcom into a single `pgcimg.exe`.
 
 PGCIMG aims to expand upon PGCBMP by John Elliott. Taking a fresh start, it
 broadens support to other "PG" clone cards, works with 386-speed computers on
@@ -39,8 +41,8 @@ at power-up, without switching the PC off.
 
 ## Download
 
-[downloads/pgcimg-0.1.20.zip](downloads/pgcimg-0.1.20.zip) holds `pgcimg.exe`
-0.1.20, built with OpenWatcom as described under [Building](#building), and
+[downloads/pgcimg-0.1.21.zip](downloads/pgcimg-0.1.21.zip) holds `pgcimg.exe`
+0.1.21, built with OpenWatcom as described under [Building](#building), and
 the license. Unzip it on the DOS machine (PKUNZIP 2.04g or later, or any
 unzip) and run `pgcimg`.
 
@@ -53,9 +55,12 @@ unzip) and run `pgcimg`.
 | Matrox PG-1280 family | PGC commands at C6000h or C6400h | as the board reports | 8 bits a primary |
 | VMI Image Manager 1024 (untested) | PGC commands at C6000h or C6400h | 1024 × 800 or 640 × 480, from its type byte | 8 bits a primary |
 | Matrox PG-641, PG-1024, PG-1281, PG2-1281 (PG Series 1) | LIB Shell commands at C600h or `PG1281` | as the board reports | as the board reports |
+| Verticom M-16 with ROM 2.1 (untested) | its own 68000 program, through the mailbox at BC000h and CGA ports 3D8h and 3DAh | 640 × 480, 16 colours | 4 bits a primary |
+| Verticom M-16E (untested) | the same | 640 × 480, 16 colours | 6 bits a primary |
+| Verticom M-256E (untested) | the same | 640 × 480, 256 colours | 6 bits a primary |
 
-PGCIMG first looks for a LIB Shell board, then for a PGC-compatible board at
-C6000h and C6400h. It uses the board's whole screen, at whatever size the board
+PGCIMG first looks for a LIB Shell board, then for a Verticom M-series
+board, then for a PGC-compatible board at C6000h and C6400h. It uses the board's whole screen, at whatever size the board
 reports (640 × 480 to 2048 × 2048).
 
 - **PGC-compatible boards.** PGCIMG switches the board to hexadecimal
@@ -67,6 +72,28 @@ reports (640 × 480 to 2048 × 2048).
   1024, as VMI's driver for AutoCAD does: it gets `LUTX` colours too, and
   the screen size that byte gives. Nobody has tried PGCIMG on one yet; a
   `pgcimg -d` log from one would be welcome.
+- **Verticom M-series boards.** Their ROMs draw nothing themselves:
+  Verticom's own software loads a drawing program into the board first
+  (`VERT.COM`). PGCIMG doesn't need it. It loads a small 68000 program of
+  its own, which is built into `pgcimg.exe`, sends it the colour table and
+  the picture's rows, and hands the board back to its ROM at the end. The
+  ROM tells the boards apart: the M-16's answers in packets, the M-16E's
+  reports its model, and an M-256E has 8 bit planes where an M-16E has 4.
+  - **`VERT.COM` must not be loaded.** A board running it no longer answers
+    as its ROM does, and PGCIMG says so: take it out of `CONFIG.SYS` and
+    restart.
+  - **16 colours.** On the M-16 and M-16E, pictures with up to 16 colours in
+    their palette keep them. Others use a fixed table of 2 reds, 4 greens
+    and 2 blues, dithered, and grey pictures 16 greys.
+  - **Afterwards** the M-16E and M-256E show their text emulation again if
+    they showed it before. The colour table is not put back, and on the
+    M-16 the picture stays on the screen.
+  - **Untested on real boards.** PGCIMG has run only on emulated boards
+    running the real ROMs (see [Testing](testing.md)). How the PC reaches
+    the board, the mailbox at BC000h and the two CGA port bits, comes from
+    AutoCAD's driver, whose commands are the M-16E ROM's. The M-16's ROM
+    takes another format, so that it is reached the same way is an
+    assumption. A `pgcimg -d` log from any of them would be welcome.
 - **LIB Shell boards.** The LIB Shell board-side code must already be loaded,
   for example with `c:\pg\ls\pgdown1 c:\pg\ls\ls.out`, as [Matrox's software](https://archive.org/details/matrox-pg-series) describes. If the board is not at C600h, set its segment in the
   environment as for Matrox's own programs, for example `set PG1281=0xCE00`.
@@ -105,7 +132,9 @@ How the picture is shown:
   colours. True-colour pictures use a fixed 6 × 6 × 6 colour cube with ordered
   (Bayer) dithering. The cube's levels (0, 51, … 255) are exact even in the IBM
   PGC's 4-bit colour table. Grey pictures (or `-g`) use 256 greys, or 16
-  dithered greys on the IBM PGC. `-n` rounds to the nearest colour instead of
+  dithered greys on the IBM PGC. The 16-colour Verticom boards have 16 greys
+  too, and use a dithered 2 × 4 × 2 table in place of the cube, also for
+  palettes of more than 16 colours. `-n` rounds to the nearest colour instead of
   dithering.
 - **Transparency.** Transparent parts are blended onto black.
 
@@ -115,9 +144,9 @@ BMP. PNG checksums are not checked.
 
 ### Memory and speed
 
-PGCIMG uses no floating point. Loaded, it takes 66,144 bytes: 37.6 KB of code
-and 28.5 KB of tables, other data and stack. With the 256-byte PSP and all
-640 KB free, about 589 KB is left for picture buffers.
+PGCIMG uses no floating point. Loaded, it takes 75,248 bytes: 42.3 KB of code
+and 33 KB of tables, other data and stack. With the 256-byte PSP and all
+640 KB free, about 580 KB is left for picture buffers.
 
 The decoders never hold a whole picture. They decode a few rows at a time and
 send each one to the board. So the memory a picture needs depends on its
@@ -157,10 +186,10 @@ Memory runs out first in these cases, and PGCIMG reports "not enough memory"
 before touching the board:
 
 - **Rare JPEG sampling layouts.** If all three components are 1 × 2, the
-  limit is about 11,400 pixels wide. For the largest legal MCU of 10 blocks,
-  it is about 13,600.
+  limit is about 11,200 pixels wide. For the largest legal MCU of 10 blocks,
+  it is about 13,400.
 - **Machines with less free memory.** DOS and drivers usually leave 550 to
-  620 KB. With 560 KB free, a 4:4:0 JPEG fits up to about 14,300 pixels wide.
+  620 KB. With 560 KB free, a 4:4:0 JPEG fits up to about 14,000 pixels wide.
   Everything else in the table still fits.
 
 The disk can limit huge BMPs first. A FAT16 file cannot exceed 2 GB, so a
@@ -211,6 +240,13 @@ detects WMAKE and Borland MAKE; anything else is taken as NMAKE:
 
 `make clean` (or `wmake clean`, `nmake clean`) removes the object and program.
 OpenWatcom can also cross-build from Linux or Windows with the same `wmake`.
+
+`pgcimg.c` includes `vert68k.h`, the bytes of the 68000 program that PGCIMG
+loads into a Verticom board, so they end up inside `pgcimg.exe` and the
+program needs no other file. The header is in the repository, so building
+needs only the C compiler. After changing the 68000 program's source,
+`m68k/vert.s`, run `m68k/build.sh` to make the header again; it needs GNU
+binutils for the 68000 (on Debian and Ubuntu, `binutils-m68k-linux-gnu`).
 
 ## Testing
 See [Testing](testing.md) for information.
@@ -269,7 +305,13 @@ code.
   how they drive the IBM PGC, HP 82960, Matrox PG-640, VMI Image Manager 1024
   and Verticom boards (see Driver analysis under [Hardware](hardware.md)).
   PGCIMG's Image Manager support follows `DS1024.DRV`: the type byte at 3FAh
-  and `LUTX` colours.
+  and `LUTX` colours. Its Verticom support takes from `DSVERT.DRV` the
+  mailbox at BC000h and the handshake on ports 3D8h and 3DAh.
+- **The Verticom M-16 (ROM 2.1) and M-16E firmware**, read from the boards'
+  EPROMs and examined by disassembly (see Verticom M-series firmware under
+  [Hardware](hardware.md)). PGCIMG's 68000 program uses the boards' drawing
+  engine, colour tables and host protocols as the ROMs do, and
+  `tests/verticom.py` runs the ROMs themselves.
 - **Inflate** decodes Huffman codes by the method of Mark Adler's `puff.c`
   (zlib distribution). It follows RFC 1950/1951 and the PNG specification.
 - **JPEG** follows ITU-T T.81 and JFIF. The IDCT is the Arai–Agui–Nakajima

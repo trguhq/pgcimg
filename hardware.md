@@ -243,8 +243,10 @@ later work.
 
 Other programs' drivers for these boards and boards like them, and the
 Verticom M-series boards' own firmware, examined by disassembly. PGCIMG uses
-only a little of it: the VMI Image Manager 1024's
-type byte and its `LUTX` colours (see the end of the Image Manager notes).
+the VMI Image Manager 1024's type byte and its `LUTX` colours (see the end
+of the Image Manager notes), and for the Verticom M-series, the handshake
+of AutoCAD's driver and what the ROMs show of the boards (see
+[PGCIMG's program](#pgcimgs-program)).
 (Matrox's Windows 3.1 drivers for the PG Series 1 boards are covered under
 Matrox Lib Shell above.)
 
@@ -529,7 +531,8 @@ In short:
   that message, since the call that would draw it has been replaced by
   three `NOP`s.
 - **Both ROMs load and run a program from the PC.** Anything can be loaded
-  that way, so a program other than VERT.COM could drive either board.
+  that way, so a program other than VERT.COM can drive either board.
+  PGCIMG does: see [PGCIMG's program](#pgcimgs-program).
 - **The boards have no jumpers or DIP switches,** and the ROMs read no
   other settings. Neither ROM emulates the PGC either: see
   [Switches, jumpers and PGC compatibility](#switches-jumpers-and-pgc-compatibility).
@@ -801,7 +804,7 @@ opcodes:
 | Bytes | What the ROM does |
 | --- | --- |
 | `00` x p1 p2 p3 a (3 bytes) | keeps p1–p3 and a for the loaded program (x is ignored). Replies with the load address 200600h in bytes 1–3, low byte first, and the status at 200038h (0 after power-up) |
-| `01` n a (3 bytes, low byte first) d1 … dn | copies the n bytes (1 to 255) to address a. Writes no status |
+| `01` x n a (3 bytes, low byte first) d1 … dn | copies the n bytes (1 to 255) to address a (x is ignored). Writes no status |
 | `31` m, or `37` m | if anything has been loaded: status 00; with m = 4, reloads the text colours; then jumps to the address stored at 200600h. If nothing has been loaded, status 05 |
 | `40` | shows the text emulation (status 00) |
 | `41` | shows the graphics, with the colours at 200052h (status 00) |
@@ -881,3 +884,73 @@ line asks for the power-on result: the dump should then start `C1 00` if
 the tests passed. On either board, `-e bc00:f 5a` followed by
 `-d c600:f l1` shows whether the RAM at C6000h is the mailbox: it is if
 that reads 5A.
+
+#### PGCIMG's program
+
+PGCIMG drives all three boards with a 68000 program of its own,
+`m68k/vert.s`, which it loads into the board through the ROM. It is built
+twice from the one source, about 480 bytes for the M-16 and 650 for the
+M-16E and M-256E, and both are compiled into `pgcimg.exe` from `vert68k.h`.
+The program uses only what the ROMs show: the mailbox and handshake, the
+colour tables, and the drawing engine's pel port, fill and clip window.
+
+**The PC's side** is AutoCAD's handshake (see `DSVERT.DRV` above): write
+the mailbox at BC000h, set bit 6 of 3D8h (keeping the BIOS's mode byte at
+40:65 in the other bits), wait until bit 4 of 3DAh is 1, clear bit 6, wait
+until bit 4 is 0; the reply is then in the mailbox. AutoCAD waits for
+ever; PGCIMG gives up after 3 timer ticks (about 0.16 s) while it looks for
+the board, and after 2 seconds once it has found it.
+
+**Finding the board:**
+
+1. Bit 4 of 3DAh must be 0.
+2. PGCIMG saves the first 16 bytes at BC000h (on a real CGA they are its
+   display memory) and sends the M-16's status request, `82 50 00`.
+3. An M-16 answers with header C1h, C2h or C5h and its power-on result,
+   0 to 8. The M-16E's ROM answers 05, an opcode it doesn't know; PGCIMG
+   then sends `B0`, and the reply must give 640 × 480 and 4 bits a pel (an
+   M-16E) or 8 (an M-256E).
+4. Otherwise PGCIMG puts the 16 bytes back. If something changed byte 0
+   all the same, it says that VERT.COM may be loaded: a board running
+   Verticom's program no longer answers as its ROM does.
+
+**Loading:**
+
+- **M-16:** `BC` packets of up to 15 bytes load the program at 11000h;
+  one more puts its start address at 1064Ah; `B7` starts it.
+- **M-16E and M-256E:** `00` must answer 200600h, the load address; `01`
+  packets load the program there; `31 03` starts it, as AutoCAD's driver
+  starts VERT.COM's.
+
+**The mailbox's size.** PGCIMG writes 256 bytes at BC000h and reads them
+back, halving down to 16 until they all stick without repeating. The
+program then echoes a command that fills what is left; if the 68000 saw
+less than the PC did, PGCIMG halves the size until both agree.
+
+**The program's commands** use the same handshake. On the M-16, byte 0 is
+a header, 80h, and the command starts at byte 1; the program reads the
+mailbox itself, so the header's count is not used. The program writes A5h
+to byte 0 when it has finished.
+
+| Bytes | What the program does |
+| --- | --- |
+| `C0` n d1 … dn | echo: replies with the sum of the n bytes and the sum of the running sums (bytes 1 and 2), what the board showed at first (byte 3: 3 the graphics, 4 the text emulation) and the bits a pel (byte 4) |
+| `C1` i n, then r g b for each | n colours from entry i, 8 bits a primary. The M-16 keeps the top 4 bits of each, through 20000h and 10000Bh. The M-16E and M-256E keep 6, in the ROM's copy at 200052h, and load the RAMDAC at once if the graphics are shown |
+| `C2` c | clears the screen to colour c with the engine's fill |
+| `C3` n x y p1 … pn | n pels (1 to 255) from x, y (2 bytes each, low byte first; y = 0 is the top line) through the pel port, stepping right |
+| `C4` n p1 … pn | n more pels, on from where the last ended |
+| `C5` | shows the graphics, as the ROM's `41` does. The M-16 shows only the graphics, so there it does nothing |
+| `C6` | goes back to the ROM's command loop |
+| anything else | handed to the ROM, as if the program weren't there, so `pgcimg` finds the board again next time |
+
+Pels are written with the plane write mask FFh, mode 1020h, colour unit
+function 0 and logic 88h, the same as the ROMs' own pel writes; the clip
+window is the whole screen. At the end PGCIMG sends `C6`, and on the
+M-16E and M-256E, `40` if the text emulation was shown at first.
+
+**What is not known** is the PC's side. For the M-16E it is inferred from
+AutoCAD's driver, whose commands are the M-16E ROM's. For the M-16 it is
+an assumption: its ROM takes a different format, answers by writing
+40000h, and is woken by interrupt 254, and PGCIMG takes these to be
+bit 4 of 3DAh and bit 6 of 3D8h, as on the M-16E. The DEBUG session under
+[Checking on a board](#checking-on-a-board) tests exactly this.

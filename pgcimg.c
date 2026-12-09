@@ -43,7 +43,7 @@ typedef unsigned long u32;
 /* Major.minor.patch: the patch number goes up with every pushed code
  * change, and after 99 the minor number goes up instead (0.1.99 is
  * followed by 0.2.0). */
-#define VERSION "0.1.20"
+#define VERSION "0.1.21"
 
 #define MAXSCR 2048             /* the largest screen side handled */
 #define MAXW 16000U             /* widest picture: an RGB row fits 64 KB */
@@ -105,6 +105,17 @@ static void gap_wait(void)
 /* The BIOS tick count at 0040:006Ch, and its low byte. */
 #define BIOSTICKS() (*(volatile u32 far *)0x0040006CL)
 #define BIOSTICK()  (*(volatile u8 far *)0x0040006CL)
+/* The Verticom boards' two CGA ports, and the BIOS's copy of the CGA
+ * mode register (0040:0065h). */
+#ifdef __TURBOC__
+#define PORT_IN(p)     inportb(p)
+#define PORT_OUT(p, v) outportb((p), (v))
+#else
+#define PORT_IN(p)     inp(p)
+#define PORT_OUT(p, v) outp((p), (v))
+#pragma intrinsic(outp)
+#endif
+#define BIOS_CRTMODE() (*(volatile u8 far *)0x00400065L)
 #endif
 #ifndef RAW_PEEKB
 #define RAW_PEEKB(o)    PEEKB(o)
@@ -232,10 +243,12 @@ static int wait_over(unsigned ticks)
 #define NONE     0
 #define PGC      1              /* IBM PGC or a PGC-compatible board */
 #define LIBSHELL 2              /* Matrox board running the LIB Shell */
+#define VERTICOM 3              /* Verticom M-series board */
 static int board = NONE;
 static const char *board_name = "";
 static unsigned board_seg;
 static unsigned scr_w = 640, scr_h = 480;
+static unsigned scr_colours = 256;      /* colours shown at once: 16 or 256 */
 static int dac8;                /* 8 bits per primary in the LUT, else 4 */
 static int dead;                /* the board stopped answering */
 static unsigned board_err;      /* last error code the board reported */
@@ -1655,15 +1668,345 @@ static void ls_close(void)
 }
 
 /* ------------------------------------------------------------------ */
-/* Either board.                                                       */
+/* Verticom M-series boards: the M-16 (with ROM 2.1), M-16E and        */
+/* M-256E.  The PC reaches the board's 68000 through a mailbox at      */
+/* BC000h and two bits of the CGA ports that the board emulates, as    */
+/* AutoCAD's driver does: the PC writes a command in the mailbox, sets */
+/* bit 6 of 3D8h, waits for bit 4 of 3DAh to be 1, clears bit 6 and    */
+/* waits for bit 4 to be 0 again; then the reply is in the mailbox.    */
+/* The boards' ROMs draw nothing themselves, so PGCIMG loads a program */
+/* of its own (m68k/vert.s), which takes the colours and the rows.     */
+/* See hardware.md, under Verticom M-series firmware.                  */
+/* ------------------------------------------------------------------ */
+#define VT_SEG   0xBC00         /* the mailbox */
+#define VT_MODE  0x3D8          /* bit 6: a command is ready */
+#define VT_STAT  0x3DA          /* bit 4: the board has it (busy) */
+#define VT_M16   1              /* M-16, ROM 2.1: 16 colours, 4-bit LUT */
+#define VT_M16E  2              /* M-16E: 16 colours, 6-bit LUT */
+#define VT_M256E 3              /* M-256E: 256 colours, 6-bit LUT */
+
+/* PGCIMG's program, vt_prog_m16e and vt_prog_m16: the bytes, made from
+ * m68k/vert.s by m68k/build.sh, are compiled in from this header. */
+#include "vert68k.h"
+
+static int vt_model;
+static u8 vt_cga;               /* the CGA mode register, from the BIOS */
+static unsigned vt_box;         /* mailbox bytes the board can use */
+static unsigned vt_hdr;         /* 1 on the M-16: byte 0 is a header */
+static int vt_text;             /* the text emulation was shown at first */
+static int vt_other;            /* something answered, but not as a ROM */
+static u8 vt_buf[264];          /* a command for PGCIMG's program */
+
+/* Wait until bit 4 of 3DAh is 'want' (0 or 10h). */
+static int vt_wait(unsigned want, unsigned ticks)
+{
+    unsigned n;
+    wait_start();
+    for (n = 1;; ++n) {
+        if (((unsigned)PORT_IN(VT_STAT) & 0x10) == want)
+            return 1;
+        if (n % 32 == 0 && wait_over(ticks))
+            return 0;
+    }
+}
+
+/* Hand the board what is in its mailbox and wait until it has
+ * finished with it. */
+static int vt_go(unsigned ticks)
+{
+    int ok;
+    PORT_OUT(VT_MODE, vt_cga | 0x40);
+    ok = vt_wait(0x10, ticks);
+    PORT_OUT(VT_MODE, vt_cga);
+    return ok && vt_wait(0, ticks);
+}
+
+/* A command for the ROM: n bytes, then its reply (16 bytes) in r. */
+static int vt_rom(const u8 *b, unsigned n, u8 *r, unsigned ticks)
+{
+    unsigned i;
+    int ok;
+    for (i = 0; i < n; ++i)
+        RAW_POKEB(i, b[i]);
+    ok = vt_go(ticks);
+    for (i = 0; i < 16; ++i)
+        r[i] = RAW_PEEKB(i);
+    return ok;
+}
+
+/* A command for PGCIMG's program: vt_buf[0] to [n-1].  It answers A5h. */
+static int vt_send(unsigned n)
+{
+    unsigned i;
+    if (dead)
+        return 0;
+    if (vt_hdr)
+        RAW_POKEB(0, 0x80);
+    for (i = 0; i < n; ++i)
+        RAW_POKEB(vt_hdr + i, vt_buf[i]);
+    if (!vt_go(SECONDS(2)) || RAW_PEEKB(0) != 0xA5) {
+        note("  no answer to command %02X\n", vt_buf[0]);
+        dead = 1;
+        return 0;
+    }
+    return 1;
+}
+
+/* How much of the mailbox the PC sees: 16 to 256 bytes that keep what
+ * is written, without repeating. */
+static unsigned vt_measure(void)
+{
+    unsigned s, k;
+    for (s = 256; s > 16; s /= 2) {
+        for (k = 0; k < s; ++k)
+            RAW_POKEB(k, k ^ 0x5A);
+        for (k = 0; k < s && RAW_PEEKB(k) == (k ^ 0x5A); ++k)
+            ;
+        if (k == s)
+            break;
+    }
+    return s;
+}
+
+/* Load PGCIMG's program and start it. */
+static int vt_load(void)
+{
+    static const u8 where[8] = { 0 }, start[2] = { 0x31, 0x03 };
+    static const u8 jump[9] = { 0xC8, 0xBC, 0x4A, 0x06, 0x01, 0, 0, 0, 0 };
+    static const u8 go[2] = { 0x81, 0xB7 };
+    const u8 *prog;
+    u8 b[264], r[16];
+    u32 at;
+    unsigned len, o, n, i, room;
+
+    if (vt_model == VT_M16) {
+        /* Download packets of at most 15 bytes after a header byte
+         * (bit 7: the first, with BCh and the address; bit 6: the
+         * last); then the start address to 1064Ah, then request B7. */
+        prog = vt_prog_m16;
+        len = sizeof vt_prog_m16;
+        at = 0x11000L;
+        for (o = 0; o < len; o += n) {
+            i = o == 0 ? 5 : 1;
+            n = len - o < 16 - i ? len - o : 16 - i;
+            b[0] = (u8)((o == 0 ? 0x80 : 0) | (o + n == len ? 0x40 : 0) | (i - 1 + n));
+            b[1] = 0xBC;
+            b[2] = (u8)at;
+            b[3] = (u8)(at >> 8);
+            b[4] = (u8)(at >> 16);
+            memcpy(b + i, prog + o, n);
+            if (!vt_rom(b, i + n, r, SECONDS(2)) || r[0] != 0)
+                return 0;
+        }
+        memcpy(b, jump, 9);
+        memcpy(b + 5, prog, 4);         /* the program's first long */
+        if (!vt_rom(b, 9, r, SECONDS(2)) || r[0] != 0 ||
+            !vt_rom(go, 2, r, SECONDS(2)) || r[0] != 0)
+            return 0;
+        return 1;
+    }
+    /* M-16E and M-256E: opcode 00 tells where to load (200600h); 01
+     * loads; 31 starts the program, at the address in its first long. */
+    prog = vt_prog_m16e;
+    len = sizeof vt_prog_m16e;
+    if (!vt_rom(where, 8, r, SECONDS(2)) || r[1] != 0x00 || r[2] != 0x06 || r[3] != 0x20) {
+        note("  the ROM does not load at 200600h (opcode 00 answered %02X %02X %02X %02X)\n",
+             r[0], r[1], r[2], r[3]);
+        return 0;
+    }
+    room = (vt_box < 192 ? vt_box : 192) - 6;
+    at = 0x200600L;
+    for (o = 0; o < len; o += n) {
+        n = len - o < room ? len - o : room;
+        b[0] = 0x01;
+        b[1] = 0;
+        b[2] = (u8)n;
+        b[3] = (u8)(at + o);
+        b[4] = (u8)((at + o) >> 8);
+        b[5] = (u8)((at + o) >> 16);
+        memcpy(b + 6, prog + o, n);
+        if (!vt_rom(b, 6 + n, r, SECONDS(2)))
+            return 0;
+    }
+    return vt_rom(start, 2, r, SECONDS(2)) && r[0] == 0;
+}
+
+/* Command C0 with n bytes: 1 when PGCIMG's program saw them all;
+ * info gets the display shown and the bits a pel. */
+static int vt_echo(unsigned n, u8 *info)
+{
+    unsigned i;
+    u8 s = 0, t = 0;
+    vt_buf[0] = 0xC0;
+    vt_buf[1] = (u8)n;
+    for (i = 0; i < n; ++i) {
+        vt_buf[2 + i] = (u8)(i * 37 + 11);
+        s += vt_buf[2 + i];
+        t += s;
+    }
+    if (!vt_send(n + 2))
+        return 0;
+    info[0] = RAW_PEEKB(3);
+    info[1] = RAW_PEEKB(4);
+    return RAW_PEEKB(1) == s && RAW_PEEKB(2) == t;
+}
+
+static int vt_open(void)
+{
+    static const u8 status[3] = { 0x82, 0x50, 0x00 }, inquiry[1] = { 0xB0 };
+    u8 b[16], saved[16], info[2];
+    unsigned i;
+    int ok;
+
+    vt_cga = BIOS_CRTMODE();
+    SETWIN(VT_SEG);
+    note("Verticom M-series board (mailbox %04X:0000, ports %03Xh and %03Xh): ",
+         VT_SEG, VT_MODE, VT_STAT);
+    if (!vt_wait(0, 3)) {
+        note("no (bit 4 of %03Xh stays 1)\n", VT_STAT);
+        return 0;
+    }
+    /* On a real CGA this is its memory: put it back if no board is
+     * found.  The M-16's ROM answers its status request (header 82h,
+     * request 50h 00h) with header C1h, C2h or C5h and its power-on
+     * test result; the M-16E's ROM answers 05h (an opcode it does not
+     * know) and then its inquiry, B0h. */
+    for (i = 0; i < 16; ++i)
+        saved[i] = RAW_PEEKB(i);
+    ok = vt_rom(status, 3, b, 3);
+    if (ok && (b[0] == 0xC1 || b[0] == 0xC2 || b[0] == 0xC5) && b[1] <= 8) {
+        vt_model = VT_M16;
+        note("yes: an M-16 (its power-on test result is %u)\n", b[1]);
+    } else if (ok && b[0] == 0x05) {
+        ok = vt_rom(inquiry, 1, b, 3);
+        if (ok && b[0] == 0 && b[4] == 0x80 && b[5] == 0x02 && b[6] == 0xE0 &&
+            b[7] == 0x01 && (b[8] == 4 || b[8] == 8)) {
+            vt_model = b[8] == 8 ? VT_M256E : VT_M16E;
+            note("yes: model %u, %u bits a pel\n", b[1], b[8]);
+        }
+    }
+    if (!vt_model) {
+        if (ok && b[0] != status[0])
+            vt_other = 1;       /* (it changed the mailbox) */
+        note(vt_other ? "no: something answered, but not as a Verticom ROM "
+             "(mailbox %02X %02X %02X %02X)\n" : "no\n", b[0], b[1], b[2], b[3]);
+        for (i = 0; i < 16; ++i)
+            RAW_POKEB(i, saved[i]);
+        return 0;
+    }
+    board = VERTICOM;
+    board_seg = VT_SEG;
+    board_name = vt_model == VT_M16 ? "Verticom M-16"
+                 : vt_model == VT_M16E ? "Verticom M-16E" : "Verticom M-256E";
+    dead = 0;
+    scr_w = 640;
+    scr_h = 480;
+    scr_colours = vt_model == VT_M256E ? 256 : 16;
+    dac8 = vt_model == VT_M256E;        /* (256 greys; the LUT has 6 bits) */
+    vt_hdr = vt_model == VT_M16;
+    vt_box = vt_measure();
+    note("  the PC sees %u bytes of mailbox; loading PGCIMG's program\n", vt_box);
+    if (!vt_load()) {
+        err = "the Verticom board did not take PGCIMG's program";
+        dead = 1;
+        return 0;
+    }
+    /* Check that the program runs and sees the whole mailbox. */
+    for (;;) {
+        i = vt_box - vt_hdr - 2;
+        if (vt_echo(i < 255 ? i : 255, info))
+            break;
+        if (dead || vt_box == 16) {
+            err = "PGCIMG's program on the Verticom board does not answer";
+            dead = 1;
+            return 0;
+        }
+        vt_box /= 2;
+    }
+    vt_text = info[0] == 4;
+    note("  running; it uses %u bytes of mailbox; it showed %s\n", vt_box,
+         vt_text ? "its text emulation" : "its graphics");
+    return 1;
+}
+
+/* The LUT: pal holds 8 bits a primary, as many entries as colours. */
+static void vt_lut(const u8 *pal)
+{
+    unsigned i, n, per = (vt_box - vt_hdr - 3) / 3;
+    if (per > 85)
+        per = 85;
+    for (i = 0; i < scr_colours && !dead; i += n) {
+        n = scr_colours - i < per ? scr_colours - i : per;
+        vt_buf[0] = 0xC1;
+        vt_buf[1] = (u8)i;
+        vt_buf[2] = (u8)n;
+        memcpy(vt_buf + 3, pal + 3 * i, 3 * n);
+        vt_send(3 + 3 * n);
+    }
+}
+
+static void vt_start(unsigned bg)
+{
+    vt_buf[0] = 0xC2;           /* clear to bg */
+    vt_buf[1] = (u8)bg;
+    vt_send(2);
+    vt_buf[0] = 0xC5;           /* show the graphics */
+    vt_send(1);
+}
+
+static void vt_row(unsigned y, unsigned x, const u8 *p, unsigned n)
+{
+    unsigned k, h, room;
+    for (h = 6; n && !dead; h = 2) {
+        room = vt_box - vt_hdr - h;
+        k = n < room ? n : room;
+        if (k > 255)
+            k = 255;
+        if (h == 6) {           /* C3 n x y: from (x, y) */
+            vt_buf[0] = 0xC3;
+            vt_buf[2] = (u8)x;
+            vt_buf[3] = (u8)(x >> 8);
+            vt_buf[4] = (u8)y;
+            vt_buf[5] = (u8)(y >> 8);
+        } else                  /* C4 n: on from there */
+            vt_buf[0] = 0xC4;
+        vt_buf[1] = (u8)k;
+        memcpy(vt_buf + h, p, k);
+        vt_send(h + k);
+        p += k;
+        n -= k;
+    }
+}
+
+/* Hand the board back to its ROM, showing the text emulation again if
+ * that was shown at the start. */
+static void vt_close(void)
+{
+    static const u8 text[1] = { 0x40 };
+    u8 r[16];
+    if (dead)
+        return;
+    vt_buf[0] = 0xC6;
+    if (!vt_send(1))
+        return;
+    if (vt_text && vt_model != VT_M16 && (!vt_rom(text, 1, r, SECONDS(2)) || r[0] != 0))
+        note("  the board did not go back to its text emulation\n");
+}
+
+/* ------------------------------------------------------------------ */
+/* Any board.                                                          */
 /* ------------------------------------------------------------------ */
 static int board_open(void)
 {
     int found;
     /* The LIB Shell test goes first: it touches only 318h-31Fh, which
-     * a PGC does not use, while the PGC test sends commands. */
+     * a PGC does not use, while the PGC test sends commands.  The
+     * Verticom test goes before the PGC's, which would otherwise take
+     * the RAM those boards have at C6000h for a PGC that does not
+     * answer. */
     looking = 1;
-    found = ls_open() || (board == NONE && !quit && pgc_open());
+    found = ls_open() || (board == NONE && !quit && vt_open()) ||
+            (board == NONE && !quit && pgc_open());
     looking = 0;
     return found;
 }
@@ -1679,6 +2022,9 @@ static void board_start(const u8 *pal, unsigned bg)
         pgc_put(0);
         pgc_send();
         pgc_showing = 1;
+    } else if (board == VERTICOM) {
+        vt_lut(pal);
+        vt_start(bg);
     } else {
         ls_lut(pal);
         ls_start(bg);
@@ -1693,6 +2039,8 @@ static void board_row(unsigned y, unsigned x, const u8 *p, unsigned n)
     u32 t = BIOSTICKS();
     if (board == PGC)
         pgc_row(y, x, p, n);
+    else if (board == VERTICOM)
+        vt_row(y, x, p, n);
     else
         ls_row(y, x, p, n);
     t_board += BIOSTICKS() - t;
@@ -1704,6 +2052,8 @@ static void board_close(void)
         pgc_close();
     else if (board == LIBSHELL)
         ls_close();
+    else if (board == VERTICOM)
+        vt_close();
 }
 
 /* ------------------------------------------------------------------ */
@@ -1719,6 +2069,9 @@ static unsigned img_w, img_h;
 static const char *img_type = "";
 static u8 pal[768];             /* the LUT: the picture's palette, */
                                 /* a grey ramp or a colour cube */
+static unsigned pal_n;          /* entries in the picture's palette */
+static u8 img_pal[768];         /* the picture's palette, when its */
+static int from_pal;            /* indices are dithered (16 colours) */
 static int opt_crop, opt_gray, opt_nodither, opt_verbose;
 static int shown;               /* the board is showing the picture */
 static u32 t_shown, t_sent;     /* BIOS ticks: picture started, all sent */
@@ -1727,6 +2080,7 @@ static int mode;                /* how rows are mapped (below) */
 #define MAP_INDEX 0             /* copy the palette indices */
 #define MAP_GRAY  1             /* dither to a grey ramp */
 #define MAP_CUBE  2             /* dither to a 6x6x6 colour cube */
+#define MAP_CUBE16 3            /* dither to 2 x 4 x 2 (16 colours) */
 
 /* Scaling: a picture larger than the screen is shrunk to fit (unless
  * -c), keeping its shape, by picking pixels ('nearest neighbour').  The
@@ -1742,6 +2096,7 @@ static u8 line[MAXSCR];         /* the screen row being built */
  * pixel's screen position.  lf[v] holds level * 64 + remainder, so that
  * (lf[v] + 63 - d) >> 6 is the result: one add and one shift. */
 static u16 lf[256];
+static u16 lf2[256];            /* the same for 2 levels (MAP_CUBE16) */
 static const u8 bayer[64] = {
      0, 32,  8, 40,  2, 34, 10, 42,  48, 16, 56, 24, 50, 18, 58, 26,
     12, 44,  4, 36, 14, 46,  6, 38,  60, 28, 52, 20, 62, 30, 54, 22,
@@ -1750,13 +2105,13 @@ static const u8 bayer[64] = {
 };
 static const u8 nodither[8] = { 31, 31, 31, 31, 31, 31, 31, 31 };
 
-/* 'levels' evenly spaced levels: 6, 16 or 256 (255 / (levels-1) is
- * then a whole number). */
-static void make_levels(unsigned levels)
+/* 'levels' evenly spaced levels in t: 2, 4, 6, 16 or 256 (255 /
+ * (levels-1) is then a whole number). */
+static void make_levels(u16 *t, unsigned levels)
 {
     unsigned v, step = 255 / (levels - 1);
     for (v = 0; v < 256; ++v)
-        lf[v] = (u16)(v / step * 64 + (v % step) * 64 / step);
+        t[v] = (u16)(v / step * 64 + (v % step) * 64 / step);
 }
 
 static unsigned luma(const u8 *p)
@@ -1784,29 +2139,46 @@ static int begin(void)
                     : board != NONE ? "the board does not answer"
                     : pgc_nowrite ? "writes to the PGC's memory do not stick"
                     : "no board found");
-    if (fmt == FMT_INDEX) {
+    /* A board with 16 colours shows a palette of up to 16 as it is;
+     * a larger one is dithered like a picture in RGB. */
+    from_pal = fmt == FMT_INDEX && scr_colours < 256 && pal_n > scr_colours;
+    if (from_pal)
+        memcpy(img_pal, pal, sizeof pal);
+    if (fmt == FMT_INDEX && !from_pal) {
         mode = MAP_INDEX;
         for (i = 0; i < 256; ++i) {
             u8 *p = pal + 3 * i;
             if (opt_gray)
                 p[0] = p[1] = p[2] = (u8)luma(p);
             v = (unsigned)p[0] + p[1] + p[2];
-            if (v < best) {     /* the darkest colour is the background */
-                best = v;
+            if (v < best && i < scr_colours) {  /* the darkest colour */
+                best = v;                       /* is the background */
                 bg = i;
             }
         }
     } else if (fmt == FMT_GRAY || opt_gray) {
-        /* 256 greys with an 8-bit LUT; the IBM PGC has 16 */
+        /* 256 greys with an 8-bit LUT; the IBM PGC and the boards with
+         * 16 colours have 16 */
         mode = MAP_GRAY;
-        levels = dac8 ? 256 : 16;
-        make_levels(levels);
+        levels = dac8 && scr_colours == 256 ? 256 : 16;
+        make_levels(lf, levels);
         for (i = 0; i < 768; ++i)
             pal[i] = i / 3 < levels ? (u8)(i / 3 * (255 / (levels - 1))) : 0;
+    } else if (scr_colours < 256) {
+        /* 2 levels of red and blue, 4 of green (the eye's keenest) */
+        mode = MAP_CUBE16;
+        make_levels(lf2, 2);
+        make_levels(lf, 4);
+        memset(pal, 0, sizeof pal);
+        for (i = 0; i < 16; ++i) {
+            pal[3 * i] = (u8)(i / 8 * 255);
+            pal[3 * i + 1] = (u8)(i / 2 % 4 * 85);
+            pal[3 * i + 2] = (u8)(i % 2 * 255);
+        }
     } else {
         /* 6 levels a primary: 0, 51, ... 255, exact even with 4 bits */
         mode = MAP_CUBE;
-        make_levels(6);
+        make_levels(lf, 6);
         for (i = 0; i < 216; ++i) {
             pal[3 * i] = (u8)(i / 36 * 51);
             pal[3 * i + 1] = (u8)(i / 6 % 6 * 51);
@@ -1836,7 +2208,7 @@ static int begin(void)
     skip_y = (unsigned)((sh - out_h) / 2);
     out_x = (scr_w - out_w) / 2;
     out_y = (scr_h - out_h) / 2;
-    bytes = fmt == FMT_RGB ? 3 : 1;
+    bytes = fmt == FMT_RGB ? 3 : 1;     /* (an index for from_pal) */
     for (i = 0; i < out_w; ++i)
         xmap[i] = (u16)((u32)(i + skip_x) * s_den / s_num * bytes);
 
@@ -1845,6 +2217,9 @@ static int begin(void)
     if (board == PGC)
         note("Switching the PGC to its picture (DISPLA 0): this text is no\n"
              "longer visible on a PGC that is also the PC's display\n");
+    if (board == VERTICOM && vt_text)
+        note("Switching the board to its graphics: this text is no longer\n"
+             "visible if the board is also the PC's display\n");
     board_start(pal, bg);
     if (dead)
         return fail("the board does not answer");
@@ -1883,8 +2258,19 @@ static void map_row(const u8 *src, unsigned sy)
     } else if (mode == MAP_GRAY) {
         for (x = 0; x < out_w; ++x) {
             p = src + xmap[x];
-            v = fmt == FMT_RGB ? luma(p) : *p;
+            v = from_pal ? luma(img_pal + 3 * *p) : fmt == FMT_RGB ? luma(p) : *p;
             line[x] = (u8)((lf[v] + add[x & 7]) >> 6);
+        }
+    } else if (mode == MAP_CUBE16) {
+        for (x = 0; x < out_w; ++x) {
+            p = src + xmap[x];
+            if (from_pal)
+                p = img_pal + 3 * *p;
+            e = add[x & 7];
+            r = (lf2[p[0]] + e) >> 6;
+            g = (lf[p[1]] + e) >> 6;
+            b = (lf2[p[2]] + e) >> 6;
+            line[x] = (u8)((r * 4 + g) * 2 + b);        /* r*8 + g*2 + b */
         }
     } else {
         for (x = 0; x < out_w; ++x) {
@@ -2065,6 +2451,7 @@ static void load_bmp(void)
     if (bpp <= 8) {
         fseek(fp, 14 + (long)hsize, SEEK_SET);
         n = ncol && ncol < (1U << bpp) ? (unsigned)ncol : 1U << bpp;
+        pal_n = n;
         memset(pal, 0, sizeof pal);
         for (i = 0; i < n; ++i) {
             pal[3 * i + 2] = (u8)get8();
@@ -2493,6 +2880,7 @@ static void load_png(void)
             memset(pal, 0, sizeof pal);
             for (i = 0; i < 768 && i < len; ++i)
                 pal[i] = (u8)get8();
+            pal_n = i / 3;
             len -= i;
         } else if (type == 0x74524E53L && ctype == 3) { /* tRNS */
             for (i = 0; i < 256 && i < len; ++i) {
@@ -3105,7 +3493,8 @@ int main(int argc, char **argv)
         say("PGCIMG " VERSION "\n");
         if (board != NONE)
             say("Board:   %s at %04X:0000, %ux%u, %d-bit LUT\n",
-                board_name, board_seg, scr_w, scr_h, dac8 ? 8 : 4);
+                board_name, board_seg, scr_w, scr_h,
+                board != VERTICOM ? (dac8 ? 8 : 4) : vt_model == VT_M16 ? 4 : 6);
         if (board == PGC) {
             say("Bus:     %lu bus retries, %lu bad pointer reads, spacing %u port reads\n",
                 bus_retries, bad_reads, gap_reads);
@@ -3156,8 +3545,13 @@ int main(int argc, char **argv)
                 "(for EMM386: X=C600-C7FF).  A board left stuck by another program\n"
                 "needs the PC switched off and on.\n", pgc_nowrite);
         else if (board == NONE && !quit)
-            say("Looked for a LIB Shell board at C600h (or $PG1281) and a PGC "
-                "at C6000h and C6400h.\n");
+            say("Looked for a LIB Shell board at C600h (or $PG1281), a Verticom "
+                "M-series board\nat BC000h and a PGC at C6000h and C6400h.\n");
+        if (board == NONE && vt_other)
+            say("Something answered at ports 3D8h and 3DAh like a Verticom "
+                "M-series board, but\nnot as its ROM does.  If VERT.COM is "
+                "loaded, take it out of CONFIG.SYS and\nrestart: PGCIMG "
+                "loads a program of its own into the board.\n");
         return 1;
     }
     return 0;

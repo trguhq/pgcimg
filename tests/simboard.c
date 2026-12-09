@@ -15,6 +15,9 @@
  *   SIM=vmi640   the same in its 640 x 480 mode (type 6), with 0 at 3F8h
  *   SIM=ls       Matrox PG Series 1 with the LIB Shell, 8-bit DAC
  *   SIM=ls4      the same with a 4-bit DAC
+ *   SIM=m16      Verticom M-16 with ROM 2.1: 16 colours, 4 bits a primary
+ *   SIM=m16e     Verticom M-16E: 16 colours, 6 bits a primary
+ *   SIM=m256e    Verticom M-256E: 256 colours, 6 bits a primary
  *   SIM=none     no board
  *   SIMSEG=C640  where the board is (hex segment; default C600)
  *   SIMSLOW=n    command bytes or words the board takes per port 61h read
@@ -30,6 +33,17 @@
  *                a command), until a cold restart
  *   SIMNODISP=1  a PGC that does not go back to its text display (DISPLA 1)
  *                until a cold restart
+ *   SIMDISP=x    the PC's own display, for the boards other than Verticom's:
+ *                mono (default: nothing at BC000h or ports 3D8h and 3DAh),
+ *                cga (memory at BC000h, bit 4 of 3DAh always 0) or vga
+ *                (memory, and bit 4 of 3DAh changing all the time)
+ *   SIMBOX=n     Verticom: the mailbox bytes the PC sees (default 256),
+ *                repeated after that
+ *   SIMBOX68=n   Verticom: the mailbox bytes the 68000 sees (default SIMBOX)
+ *   SIMSHOWN=g   Verticom M-16E/M-256E: showing its graphics at the start
+ *                (default: its text emulation, as after power-up)
+ *   SIMVERT=1    Verticom: VERT.COM's program runs: it takes every command,
+ *                writes 00h over byte 0 and does nothing
  *
  * The boards check what the program sends: command formats, ring and FIFO
  * overflows, values out of range, the board left in hex mode, the display
@@ -43,7 +57,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { NONE, IBM, MATROX, PG1280, LS, LS4, VMI, VMI640 };
+enum { NONE, IBM, MATROX, PG1280, LS, LS4, VMI, VMI640, M16, M16E, M256E };
 static int kind = -1;
 static unsigned seg_here = 0xC600, cur;
 static unsigned char mem[0x400];        /* the PGC communication area */
@@ -63,6 +77,8 @@ static int problems;
 
 static void problem(const char *m) { fprintf(stderr, "SIM PROBLEM: %s\n", m); ++problems; }
 
+static void vt_init(void);
+
 static void init(void)
 {
     const char *s;
@@ -70,7 +86,8 @@ static void init(void)
     s = getenv("SIM");
     kind = !s ? IBM : !strcmp(s, "matrox") ? MATROX : !strcmp(s, "pg1280") ? PG1280 :
            !strcmp(s, "ls") ? LS : !strcmp(s, "ls4") ? LS4 : !strcmp(s, "none") ? NONE :
-           !strcmp(s, "vmi") ? VMI : !strcmp(s, "vmi640") ? VMI640 : IBM;
+           !strcmp(s, "vmi") ? VMI : !strcmp(s, "vmi640") ? VMI640 : !strcmp(s, "m16") ? M16 :
+           !strcmp(s, "m16e") ? M16E : !strcmp(s, "m256e") ? M256E : IBM;
     if ((s = getenv("SIMSEG"))) seg_here = strtoul(s, 0, 16);
     if ((s = getenv("SIMSLOW"))) slow = atoi(s);
     if ((s = getenv("SIMWARM"))) warm_ok = atoi(s);
@@ -79,6 +96,7 @@ static void init(void)
     if ((s = getenv("SIMDIE"))) die = atol(s);
     if ((s = getenv("SIMNODISP"))) nodisp = atoi(s);
     out = getenv("SIMOUT");
+    vt_init();
     if (kind == PG1280 || kind == LS || kind == LS4) { W = 1280; H = 1024; }
     if (kind == VMI) { W = 1024; H = 800; }
     fb = calloc(W, H);
@@ -116,6 +134,227 @@ static void put_lut(unsigned i, unsigned r, unsigned g, unsigned b, int four)
 {
     if (four) { r = (r & 15) * 17; g = (g & 15) * 17; b = (b & 15) * 17; }
     lut[i][0] = r; lut[i][1] = g; lut[i][2] = b;
+}
+
+/* ---------------- Verticom M-series, and the PC's own display ----------
+ * The PC reaches a Verticom board through BC000h and ports 3D8h/3DAh.  Its
+ * ROM and PGCIMG's program (m68k/vert.s) are modelled by what they do for
+ * each command, not run: tests/verticom.py runs the real ROMs. */
+static int vt_kind(void) { return kind == M16 || kind == M16E || kind == M256E; }
+static int disp;                        /* SIMDISP: 0 mono, 1 cga, 2 vga */
+static unsigned char box[1024];         /* BC000h as the PC sees it */
+static unsigned char box0[1024];        /* (what a CGA had there at first) */
+static unsigned boxn = 256, boxn68;     /* the mailbox, PC and 68000 sides */
+static unsigned char mode3d8 = 0x29;    /* the BIOS's 40:65 */
+static int req, busy, last3d8 = -1;
+static int prog;                        /* PGCIMG's program runs */
+static int vertcom;                     /* SIMVERT: VERT.COM's program runs */
+static int shown = 4, shown0;           /* M-16E: 4 text, 3 graphics */
+static int dl;                          /* M-16: in download mode */
+static unsigned long dlp;               /* M-16: where the download goes */
+static unsigned char ram[0x18000];      /* M-16: 10000-17FFF; M-16E: 200000-217FFF */
+static unsigned long loaded;            /* bytes loaded */
+static int loaded_ok;                   /* M-16E: [200039h] */
+static unsigned rx, ry, rows_ok;        /* where C4 goes on */
+static unsigned colours16(void) { return kind == M256E ? 256 : 16; }
+
+static void vt_init(void)
+{
+    const char *s;
+    unsigned i;
+    if ((s = getenv("SIMDISP"))) disp = !strcmp(s, "cga") ? 1 : !strcmp(s, "vga") ? 2 : 0;
+    if ((s = getenv("SIMBOX"))) boxn = atoi(s);
+    boxn68 = boxn;
+    if ((s = getenv("SIMBOX68"))) boxn68 = atoi(s);
+    if ((s = getenv("SIMVERT"))) vertcom = atoi(s);
+    if ((s = getenv("SIMSHOWN")) && *s == 'g') shown = 3;
+    if (kind == M16) shown = 3;
+    shown0 = shown;
+    for (i = 0; i < sizeof box; ++i)
+        box[i] = box0[i] = (unsigned char)(i * 7 + 3);     /* CGA text, say */
+}
+
+/* The 68000's view of mailbox byte k. */
+static unsigned b68(unsigned k) { return box[k % boxn68 % boxn]; }
+static void w68(unsigned k, unsigned v) { box[k % boxn68 % boxn] = (unsigned char)v; }
+
+static unsigned char *at(unsigned long a)
+{
+    unsigned long base = kind == M16 ? 0x10000UL : 0x200000UL;
+    if (a < base || a >= base + sizeof ram) { problem("68000 address out of RAM"); return ram; }
+    return ram + (a - base);
+}
+
+static unsigned long get32(unsigned long a)
+{
+    unsigned char *p = at(a);
+    return (unsigned long)p[0] << 24 | (unsigned long)p[1] << 16 | p[2] << 8 | p[3];
+}
+
+static void put_pel(unsigned x, unsigned y, unsigned v)
+{
+    if (x >= 640 || y >= 480) { problem("pel outside the screen"); return; }
+    if (v >= colours16()) problem("colour beyond the board's");
+    fb[y * W + x] = (unsigned char)v;
+    drawn = 1;
+}
+
+/* PGCIMG's program: commands C0-C6 (at byte 1 on the M-16).  0 when the
+ * opcode is not one of them: the ROM then takes it. */
+static int vt_prog(void)
+{
+    unsigned h = kind == M16, op = b68(h), a = h + 1, n, i, s1 = 0, s2 = 0;
+    if (op < 0xC0 || op > 0xC6) { prog = 0; return 0; }
+    n = b68(a);
+    switch (op) {
+    case 0xC0:
+        for (i = 0; i < n; ++i) { s1 = (s1 + b68(a + 1 + i)) & 255; s2 = (s2 + s1) & 255; }
+        w68(1, s1); w68(2, s2); w68(3, shown); w68(4, kind == M256E ? 8 : 4);
+        break;
+    case 0xC1:
+        i = n;
+        n = b68(a + 1);
+        if (i + n > colours16()) problem("colour table entry beyond the board's");
+        for (; n--; ++i, a += 3) {
+            unsigned r = b68(a + 2), g = b68(a + 3), b = b68(a + 4);
+            if (kind == M16) put_lut(i & 255, r >> 4, g >> 4, b >> 4, 1);
+            else {
+                r >>= 2; g >>= 2; b >>= 2;
+                put_lut(i & 255, r << 2 | r >> 4, g << 2 | g >> 4, b << 2 | b >> 4, 0);
+            }
+        }
+        break;
+    case 0xC2:
+        if (n >= colours16()) problem("clear to a colour beyond the board's");
+        memset(fb, n, W * H);
+        rows_ok = 0;
+        break;
+    case 0xC3:
+        rx = b68(a + 1) | b68(a + 2) << 8;
+        ry = b68(a + 3) | b68(a + 4) << 8;
+        for (i = 0; i < n; ++i) put_pel(rx++, ry, b68(a + 5 + i));
+        rows_ok = 1;
+        break;
+    case 0xC4:
+        if (!rows_ok) problem("C4 without C3 first");
+        for (i = 0; i < n; ++i) put_pel(rx++, ry, b68(a + 1 + i));
+        break;
+    case 0xC5:
+        shown = 3;
+        break;
+    case 0xC6:
+        prog = 0;
+        snapshot();
+        break;
+    }
+    if ((op == 0xC1 || op == 0xC3 || op == 0xC4) && a + 1 + (op == 0xC1 ? 2 : op == 0xC3 ? 4 : 0) + n > boxn68)
+        problem("command longer than the mailbox");
+    w68(0, 0xA5);
+    return 1;
+}
+
+/* The M-16E's ROM (opcode in byte 0, parameters from byte 1). */
+static void rom16e(void)
+{
+    unsigned op = b68(0), n, i;
+    unsigned long a;
+    switch (op) {
+    case 0x00:
+        w68(1, 0x00); w68(2, 0x06); w68(3, 0x20); w68(0, 0);
+        return;
+    case 0x01:
+        n = b68(2);
+        a = b68(3) | (unsigned long)b68(4) << 8 | (unsigned long)b68(5) << 16;
+        if (a < 0x200600UL) problem("load below 200600h");
+        if (6 + n > boxn68) problem("load longer than the mailbox");
+        for (i = 0; i < n; ++i) *at(a + i) = (unsigned char)b68(6 + i);
+        loaded += n;
+        loaded_ok = 1;
+        return;                                 /* (no status) */
+    case 0x31: case 0x37:
+        if (!loaded_ok) { w68(0, 5); return; }
+        if (get32(0x200600UL) != 0x200604UL || loaded < 100) problem("PGCIMG's program not loaded whole");
+        w68(0, 0);
+        prog = 1;
+        return;
+    case 0x40: shown = 4; w68(0, 0); return;
+    case 0x41: shown = 3; w68(0, 0); return;
+    case 0xB0:
+        w68(0, 0); w68(1, kind == M256E ? 3 : 1); w68(2, 0x34); w68(3, 0x34);
+        w68(4, 0x80); w68(5, 0x02); w68(6, 0xE0); w68(7, 0x01); w68(8, kind == M256E ? 8 : 4);
+        for (i = 9; i < 15; ++i) w68(i, 0);
+        return;
+    default:
+        w68(0, 5);
+    }
+}
+
+/* The M-16's ROM 2.1: packets with a header byte. */
+static void rom16(void)
+{
+    unsigned hdr = b68(0), n = hdr & 15, i, k = 1;
+    if (hdr & 0x80 && !dl && b68(1) == 0xBC) dl = 1;
+    if (dl) {
+        if (n == 0) problem("download packet with no bytes");
+        if (hdr & 0x80) {
+            dlp = b68(2) | (unsigned long)b68(3) << 8 | (unsigned long)b68(4) << 16;
+            k = 5;
+            n = n >= 4 ? n - 4 : 0;
+        }
+        for (i = 0; i < n; ++i) *at(dlp++) = (unsigned char)b68(k + i);
+        loaded += n;
+        if (hdr & 0x40) dl = 0;
+        w68(0, 0);
+        return;
+    }
+    if (hdr & 0x80 && b68(1) == 0x50) {
+        if (b68(2) != 0) problem("M-16 self-test requested");
+        w68(0, 0xC1); w68(1, 0);
+        return;
+    }
+    if (hdr & 0x80 && b68(1) == 0xB7) {
+        if (get32(0x1064AUL) != 0x11004UL || get32(0x11000UL) != 0x11004UL || loaded < 100)
+            problem("M-16: B7 without PGCIMG's program loaded");
+        else prog = 1;
+    }
+    w68(0, 0);
+}
+
+static void vt_command(void)
+{
+    if (vertcom) { w68(0, 0); return; }
+    if (prog && vt_prog()) return;
+    if (kind == M16) rom16(); else rom16e();
+}
+
+static unsigned vt_in(unsigned port)
+{
+    static unsigned long rnd = 1;
+    if (port != 0x3DA) { problem("read of an unexpected port"); return 0xFF; }
+    if (vt_kind()) return busy ? 0x10 : 0;
+    if (disp == 1) return 0;
+    if (disp == 2) { rnd = rnd * 1103515245UL + 12345; return (rnd >> 16) & 0x10; }
+    return 0xFF;
+}
+
+static void vt_out(unsigned port, unsigned v)
+{
+    if (port != 0x3D8) { problem("write to an unexpected port"); return; }
+    if ((v & ~0x40U) != mode3d8) problem("3D8h written with other than the BIOS's mode");
+    last3d8 = v;
+    if (!vt_kind()) return;
+    if (v & 0x40 && !req) { vt_command(); busy = 1; }
+    if (!(v & 0x40) && req) busy = 0;
+    req = (v & 0x40) != 0;
+}
+
+static void vt_report(void)
+{
+    if (last3d8 >= 0 && last3d8 & 0x40) problem("bit 6 of 3D8h left set");
+    if (vt_kind()) {
+        if (prog) problem("PGCIMG's program left running");
+        if (shown != shown0) problem("Verticom display not restored");
+    } else if (disp && memcmp(box, box0, sizeof box)) problem("the memory at BC000h not restored");
 }
 
 /* ---------------- PGC: hex-mode commands from the command ring -------- */
@@ -331,11 +570,13 @@ static void gsp_write(unsigned v)
 }
 
 /* ---------------- what pgcimg.c calls ---------------------------------- */
-static int here(void) { init(); return kind != NONE && cur == seg_here; }
+static int here(void) { init(); return kind != NONE && !vt_kind() && cur == seg_here; }
+static int at_box(void) { return cur == 0xBC00 && (vt_kind() || disp); }
 void sim_setwin(unsigned seg) { init(); cur = seg; }
 
 unsigned sim_rd8(unsigned o)
 {
+    if (at_box()) return o < sizeof box ? box[vt_kind() ? o % boxn : o] : 0xFF;
     if (!here()) return 0xFF;
     if (kind == LS || kind == LS4) {
         if (o >= 0x318 && o < 0x3B0) { problem("byte read of LS register"); return 0; }
@@ -348,6 +589,7 @@ unsigned sim_rd8(unsigned o)
 
 void sim_wr8(unsigned o, unsigned v)
 {
+    if (at_box()) { if (o < sizeof box) box[vt_kind() ? o % boxn : o] = (unsigned char)v; return; }
     if (!here()) return;
     if (v > 255) problem("byte write > 255");
     if (flaky && kind != LS && kind != LS4 && ++accesses % flaky == 0) return;
@@ -388,6 +630,10 @@ void sim_wr16(unsigned o, unsigned v)
     mem[o] = v & 255; mem[o + 1] = v >> 8;
 }
 
+unsigned sim_in(unsigned port) { init(); return vt_in(port); }
+void sim_out(unsigned port, unsigned v) { init(); vt_out(port, v); }
+unsigned sim_crtmode(void) { init(); return mode3d8; }
+
 /* The BIOS tick advances every 50 checks of it. */
 unsigned sim_tick(void) { init(); return (unsigned)(++ticks_calls / 50); }
 
@@ -397,7 +643,7 @@ unsigned sim_port61(void)
     init();
     polls_no_pause = 0;
     if (kind == LS || kind == LS4) ls_pump(slow);
-    else if (kind != NONE) pgc_pump(slow);
+    else if (kind != NONE && !vt_kind()) pgc_pump(slow);
     return 0;
 }
 
@@ -410,6 +656,7 @@ static void report(void)
         if (hexmode) problem("board left in hex mode");
         if (display != 1) problem("display not restored");
     }
+    vt_report();
     if (out && drawn && !snapped) snapshot();
     fprintf(stderr, "SIM: max polls without pause %ld, problems %d\n", max_polls_no_pause, problems);
 }
