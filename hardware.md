@@ -241,8 +241,9 @@ later work.
 
 ## Driver analysis
 
-Other programs' drivers for these boards and boards like them, examined by
-disassembly. PGCIMG uses only a little of it: the VMI Image Manager 1024's
+Other programs' drivers for these boards and boards like them, and the
+Verticom M-series boards' own firmware, examined by disassembly. PGCIMG uses
+only a little of it: the VMI Image Manager 1024's
 type byte and its `LUTX` colours (see the end of the Image Manager notes).
 (Matrox's Windows 3.1 drivers for the PG Series 1 boards are covered under
 Matrox Lib Shell above.)
@@ -454,7 +455,10 @@ its command buffer, because nothing tells the board it is there.
 The M-series has the H-series' commands, but takes them through BC000h and
 two spare bits of the CGA that it emulates. The driver never touches
 C6000h. (So the RAM that `pgcimg -d` found at C6000h on an M-16 and an
-M-16E plays no part in this interface.)
+M-16E plays no part in this interface.) What the boards' own ROMs do with
+these commands is under [Verticom M-series firmware](#verticom-m-series-firmware)
+below: most of them are carried out by a program the PC loads into the
+board first, not by the ROM.
 
 - **The interface:**
 
@@ -486,8 +490,8 @@ Coordinates are pels from the bottom left of the screen.
 
 | Opcode | Parameters | Purpose |
 | --- | --- | --- |
-| 31 | 03 (1 byte) | M: the first command at the start. Unknown, perhaps a mode |
-| 37 | 03 (1 byte) | H: the same, in place of `31 03` |
+| 31 | 03 (1 byte) | M: the first command at the start. On the M-16E it starts the program loaded into the board (see [Verticom M-series firmware](#verticom-m-series-firmware)); with 04 it would also reload the text screen's colours |
+| 37 | 03 (1 byte) | H: the same, in place of `31 03`. (The M-16E's ROM treats `37` exactly as `31`) |
 | 40 | – | show the board's emulation of the PC's text screen (AutoCAD's text screen) |
 | 41 | – | show the graphics, at the start and for AutoCAD's graphics screen |
 | 44 | colour (1 byte) | at the start, with the text background colour (M: also with 0 elsewhere). Unknown: perhaps the border colour, or clear the screen |
@@ -505,3 +509,376 @@ Coordinates are pels from the bottom left of the screen.
 | 96 | 01, 00, background, colour, s (1 byte each) | line colour. s is 1 for AutoCAD's highlighted lines (dashed, presumably), 0 otherwise. `01 00` may be the line width |
 | 98 | background, colour, p (1 byte each) | fill colour. p is 8 for highlighted fills (a pattern, presumably), 0 for solid |
 | 9C | m (1 byte) | 07 before rubber-band lines, cursor pels and highlights, 04 after: so 07 is XOR, 04 replace |
+
+### Verticom M-series firmware
+
+The 68000 firmware of two Verticom M-series boards, read from dumps of their
+ROMs (on each board, a pair of 16 KB EPROMs: one holds the even bytes, the
+other the odd): an M-16 whose ROMs are labelled 2.1, and an M-16E. Neither
+ROM has a version string or a copyright notice. Addresses in this section
+are the 68000's own, not the PC's, unless they say otherwise.
+
+In short:
+
+- **Neither ROM draws on its own.** Each runs the board's side of the host
+  interface and the emulation of the PC's text screen, and holds a library:
+  drawing routines, fonts, a stroke font, floating point. Verticom's drawing
+  commands, the ones AutoCAD sends, belong to a program that the PC loads
+  into the board first. The M-16's ROM names it: "Please insure that
+  VERT.COM is included in your CONFIG.SYS file". Version 2.1 never shows
+  that message, since the call that would draw it has been replaced by
+  three `NOP`s.
+- **Both ROMs load and run a program from the PC.** Anything can be loaded
+  that way, so a program other than VERT.COM could drive either board.
+- **The boards have no jumpers,** and the ROMs read no switches or other
+  settings. Neither ROM emulates the PGC either: see
+  [Switches, jumpers and PGC compatibility](#switches-jumpers-and-pgc-compatibility).
+- **The two boards differ more than their names suggest.** Their memory
+  maps, display controllers, colour tables and host protocols all differ.
+  Only the drawing engine is the same.
+
+#### M-16 (ROM 2.1)
+
+**Memory map:**
+
+| Address | What it is |
+| --- | --- |
+| 00000h–07FFFh | ROM, 32 KB. Its bytes XOR to 0, which the ROM test checks |
+| 10000h–17FFFh | RAM, 32 KB. 18000h–1FFFFh is tested too if it answers: room for a second 32 KB |
+| 20000h | a colour for the colour table (a word, written only) |
+| 40000h | written to tell the PC that a packet was taken or a reply is ready |
+| 68001h–6801Fh | the mailbox: byte k at 68001h + 2k, on the odd addresses only |
+| 80001h–8000Fh | a Signetics SCN2674 video display controller |
+| 100001h–100015h | the colour unit: eleven 4-bit registers, on the odd addresses |
+| 300000h–303FFFh | the drawing engine: position registers, a pel port and its registers |
+
+The stack starts at 10200h and grows down; the ROM's variables follow it.
+
+**Display.** The bitmap is 640 × 512, 4 bits a pel; the top 480 lines are
+shown, and y = 0 is the top line. The SCN2674's registers are at 80001h + 2n
+for its register n. The ROM loads it once, from the table at 3A08h:
+
+- 32 "characters" of 20 pels a row, and 120 rows of 4 lines: 640 × 480;
+- 44 characters a line (880 pel clocks) and 519 lines a frame, not
+  interlaced. The pel clock is not in the ROM; about 27.4 MHz would give
+  60 frames a second at 31.1 kHz.
+
+Commands used: 00h (master reset), 10h (load the initialisation registers),
+29h (display on), 2Bh followed by 22h when the display is set up, and 9Fh
+(all its interrupts off). The ROM never turns the 2674's interrupts on and
+never scrolls with it, and parks its cursor at 3FFh, off the screen.
+
+**Colour table.** 16 entries from 4,096: wait until bit 0 of 100011h is 0,
+write the colour to 20000h as 0RGB (4 bits a primary), then write the entry
+number to 10000Bh. The default colours (39BEh, loaded at power-up):
+
+| Entry | Colour | | Entry | Colour |
+| --- | --- | --- | --- | --- |
+| 0 | 000 black | | 8 | 6A6 grey-green |
+| 1 | 00A blue | | 9 | 00F light blue |
+| 2 | 0A0 green | | 10 | 0F0 light green |
+| 3 | 0D8 cyan | | 11 | 0EB light cyan |
+| 4 | A00 red | | 12 | F00 light red |
+| 5 | A0A magenta | | 13 | F0F light magenta |
+| 6 | 860 brown | | 14 | FF0 yellow |
+| 7 | BEA light grey | | 15 | FFF white |
+
+**Colour unit** (100001h–100015h; only the low 4 bits of each register
+count, and the ROM often writes the same value in both halves of the byte):
+
+| Register | What it does |
+| --- | --- |
+| 100001h | the background colour (the "off" colour of patterned lines) |
+| 100003h | the drawing colour |
+| 100005h | selects the function, together with the engine's mode at 303014h |
+| 100007h | an operand for some functions (0 or 0Fh, or the drawing colour) |
+| 100009h | set straight from a host command byte; unknown |
+| 10000Bh | the colour table entry to load with the colour at 20000h |
+| 10000Dh | the plane write mask |
+| 10000Fh | the display enable mask: 0 while the board starts and tests, FFh once it is ready |
+| 100011h | bit 0: a colour table write is still pending |
+| 100013h | the logic function: 66h is XOR |
+| 100015h | bit 0: a mode flag. Bits 1–3 can't be written, and nothing but the self-test reads them |
+
+**Drawing engine** (the same on the M-16E):
+
+- Pels are grouped five at a time: inside the engine, x is
+  (x div 5) × 8 + x mod 5. A self-test checks that translation for all
+  640 columns.
+- Writing y to 301000h + 2x makes x, y the current position, in one write.
+  300000h + 2x sets a second point the same way. Reading 300000h and
+  300002h gives the current position.
+- **The pel port.** A byte read or write at 302001h + 2(X + Y) reads or
+  writes the pel at the current position (through the plane write mask),
+  then steps the position: X is 0 (no step), 5 (left) or 15 (right); Y is
+  0 (no step), 20 (up) or 60 (down).
+- **Registers:**
+
+  | Register | What it does |
+  | --- | --- |
+  | 303014h | the mode: 1000h plus an operation code. Bit 3 counts widths in groups of five pels |
+  | 303028h | (count × 8) + operation, which starts the operation: 6 fills a rectangle, count lines high, going down; 2 draws count rows of an 8-bit pattern going up (a character); 1 or 3 draws a line, count pels long, to the right or the left. 0 stops |
+  | 303050h | the width (400h + width) or the pattern (400h + 8 bits, bit 0 the leftmost pel); 800h is also used |
+  | 303140h, 303280h, 303800h | a line's terms: the minor delta (+400h when y is the major axis), major − minor, and major / 2 |
+  | 303002h, 303004h, 303008h, 30300Ah | the clip window: y maximum, y minimum, x minimum, x maximum (x in the engine's form) |
+  | 303015h | status: bit 0 ready, bit 1 the position is outside the clip window, bit 2 it went further outside |
+
+  Every operation waits until bit 0 of 303015h is 1, then writes 0 to
+  303028h before setting up.
+
+**Host interface:**
+
+- **The mailbox** is 8-bit RAM on the odd addresses: byte k at 68001h + 2k,
+  presumably BC000h + k on the PC. The ROM uses bytes 0 to 15 and writes
+  its replies into them, so the PC can read the mailbox too.
+- **Interrupt 254** means the PC has put a packet in the mailbox
+  (presumably raised by bit 6 of the PC's 3D8h). The handler reads byte 0,
+  which presumably clears the request, and wakes the main loop.
+- **Writing 40000h** answers the PC (presumably as bit 4 of its 3DAh): after
+  clearing byte 0 when a packet has been taken, and on its own when a reply
+  is in the mailbox.
+- Interrupts 252 and 255 go through pointers in RAM that only a loaded
+  program changes. The ROM leaves them pointing to an `RTS`.
+
+**Packets.** Each transfer is one packet. Byte 0 is a header:
+
+| Bits | Meaning |
+| --- | --- |
+| 7 | the first packet of a command, or a request |
+| 6 | the last packet (a command is complete, or loading ends) |
+| 3–0 | the number of bytes after the header, 1 to 15 |
+
+The ROM's own requests (header bit 7 set; byte 1 is the request):
+
+| Bytes | What the ROM does |
+| --- | --- |
+| `BC`, a (3 bytes, low byte first), data | loads the data into RAM at a. Later packets without bit 7 carry more data, stored on from where the last ended; bit 6 ends loading. Every packet is acknowledged |
+| `50` n | a self-test or a utility (below), with a reply |
+| `05` hi lo c | draws character c in the text cell at offset hi:lo of the PC's text buffer (below) |
+| `71` f | f other than 0 turns the y axis over for later drawing |
+| `B7` | jumps to the loaded program, through the pointer at 1064Ah |
+
+Any other request is acknowledged and ignored.
+
+`50 n`:
+
+| n | What it does | Error codes |
+| --- | --- | --- |
+| 0 | reports the power-on test's result | – |
+| 1 | all the tests below | the first failure |
+| 2 | the 68000's registers | 1 |
+| 3 | the ROM's checksum, and the engine's x translation | 2, 3 |
+| 4 | RAM, and the 640 × 512 bitmap | 5 (with the address), 6 (with x, then y) |
+| 5 | the SCN2674's registers | 4 |
+| 6 | the engine: the pel port's stepping, fills, the clip window | 7 (with which) |
+| 7 | the colour unit's registers and the write mask | 8 (with which) |
+| 8 | shows 15 bars of colour | – |
+| 9 | echo: waits for another packet and writes the 16 bytes back. No reply | – |
+| 10, 14 | draws text: byte 3 is the count, the characters follow | – |
+| 11–13 | none: they index past the table, so the board crashes | – |
+| 15 and above | reloads the default colours | – |
+
+The reply is byte 0 = C0h + its length, then the error code (0 if all is
+well). Codes 5 and 6 add 4 bytes, low byte first; codes 7 and 8 add one. At
+power-up the board runs the tests for the 68000, the colour unit, the 2674,
+the ROM, RAM, the engine and the bitmap, and keeps the result for `50 00`.
+
+**The loaded program's command loop.** The ROM holds a command loop (4B8h)
+and a dispatcher (646h) that nothing in the ROM calls. In a command's first
+packet, byte 1 is the opcode, which selects a routine from a table at
+10328h in RAM, and the parameters are kept from 1021Ah. The loaded program
+must fill the table and point 1064Ah at the loop. The loop still hands `BC`
+and `50` to the ROM, so the PC can always get back to it. Opcodes 50h–5Fh
+reply, so they are acknowledged only after they have run.
+
+This loop reads numbers high byte first, in packets of at most 15 bytes. So
+AutoCAD's driver (192-byte commands, low byte first, no header) can't be
+talking to it as it stands: VERT.COM must bring its own loop.
+
+Several ROM routines read their parameters from 1021Ah like command
+handlers, though nothing in the ROM calls them. The opcodes they would have
+are set by the loaded table, so the guesses below are only guesses:
+
+| Routine | Parameters | What it does | Perhaps |
+| --- | --- | --- | --- |
+| 75FCh | x, y | moves to x, y | `60` |
+| 6CB4h | x, y | a point at x, y | `62` |
+| 6C14h | x, y | a line from the current point, which moves to its end | `64` |
+| 6738h | m (1–12h) | the drawing mode | `9C` |
+| 66C0h | i, w | a colour or attribute word | `96`, `98` |
+| 70C2h | s (0–12) | the line style; 0 is solid | `96` |
+| BEAh | i, –, r, g, b | one colour table entry, from the low 4 bits of r, g and b | `92` |
+| C56h | –, then r, g, b … | colour table entries 0, 1, 2 … | |
+| C2Eh | a, b | the colour unit's background (100001h) and drawing colour (100003h) | |
+| C9Eh | a | the colour unit's 100009h | |
+| CB0h | – | swaps the background and drawing colours | |
+| 79E6h, 7A3Ah | 4 numbers | the window and the viewport | |
+| 6C2h, 790h | points and radii | circles and arcs, in floating point | |
+| 3374h | x, y | replies with the colour of the pel at x, y | |
+| 332Ah, 334Ch | x | reply with x converted between pels and 0–32767 | |
+| 33CAh | – | replies FFh if the last point or line was clipped | |
+| 33B4h | – | replies 14h | |
+
+**Text.** Request `05` draws one character into the bitmap: cell = the
+offset / 2, which must be 0 to 1999 (80 × 25); x = 8 × (cell mod 80); the
+cell's 16 lines start 40 lines from the top. It uses an 8 × 16 font of 128
+characters (16 bytes each from 2439h, the bits mirrored: bit 0 is the
+leftmost pel), in colour 7 on 0. Attributes are ignored, the top bit of the
+character is dropped, and there is no cursor. The ROM sets the 2674 up for
+the bitmap only and drives no other display hardware, so the M-16
+presumably shows the PC's text this way, drawing each character as it
+arrives. What sends these requests, the board's logic or a program on the
+PC, the ROM can't show. A stroke
+font (2C38h–32F7h) is there for the loaded program; nothing in the ROM uses
+it.
+
+#### M-16E
+
+**Memory map:**
+
+| Address | What it is |
+| --- | --- |
+| 000000h–007FFFh | ROM, 32 KB, empty from 4200h. 400h–405h are six bytes that opcode `B0` reports (all 0 in this one) |
+| 020001h | written to acknowledge interrupt 252 |
+| 040001h, 040005h, 040009h | the colour table (a VGA-style RAMDAC): the entry number, its data (red, green, blue, 6 bits each), the pel mask |
+| 050001h | written 10h at power-up. Unknown |
+| 060001h onward | the mailbox: byte k at 60001h + 2k. Byte 0 takes the opcode and returns the status |
+| 0A0001h (written) | control: bit 0 shows the text emulation (1) or the graphics (0); bit 1 acknowledges interrupt 251; bit 4 is "busy" (presumably bit 4 of the PC's 3DAh) |
+| 0A0001h, 0A0003h (read) | the register number and value the PC last wrote to its CRTC at 3D4h and 3D5h |
+| 0A0005h (read) | bit 5: the PC's request (presumably bit 6 of its 3D8h). Bit 1: see below |
+| 0C0001h, 0C0003h | a 6845-type CRTC for the text emulation: register number, value |
+| 0E0001h, 0E0003h | a 6845-type CRTC for the graphics: register number, value |
+| 100001h–100015h, 300000h–3030A0h | the colour unit and drawing engine, as on the M-16 |
+| 200000h onward | RAM, sized at power-up in 128 KB steps. The stack starts at its top |
+
+**Display.** The graphics CRTC is loaded once (19EEh): 44 characters of 20
+pels a line (880 pel clocks), 32 of them shown; 128 rows of 4 lines plus 1,
+513 lines a frame, 120 rows (480 lines) shown: 640 × 480. The board has 4 or
+8 bit planes. The ROM tells them apart by writing 0 to a pel and reading it
+back: 0 means 8 planes (an M-256E, pel mask FFh), anything else 4 (an
+M-16E, pel mask 0Fh).
+
+**Text.** The text emulation is the board's own hardware; the 68000 only
+looks after its CRTC. When the PC writes its CRTC (interrupt 251), the ROM
+passes the value on to the text CRTC, changed to suit a 400-line display on
+the same monitor as the graphics:
+
+| PC's CRTC register | What the board's text CRTC gets |
+| --- | --- |
+| R0 (horizontal total) | 36h if below 50h, else 6Dh |
+| R1 (horizontal displayed) | 28h if below 35h, else 50h |
+| R2 (horizontal sync) | 2Dh if below 40h, else 5Ah |
+| R3 (sync widths) | 34h |
+| R4 (vertical total) | 1Fh if below 30h, else 7Fh |
+| R5 (vertical adjust) | 1 if bit 1 of A0005h is 1, else 4; the PC's value is ignored |
+| R6 (vertical displayed) | the PC's value if below 50h, else 64h |
+| R7 (vertical sync) | 1Bh if below 30h, else 6Fh |
+| R9 (maximum scan line) | 3 if below 5, else 0Fh: 16 lines a text row, 4 a graphics row |
+| R10, R11 (cursor) | the start and end lines doubled if below 8, blink bits kept |
+| R8, R12–R17 | the PC's value |
+
+(A register number of 12h would run off the end of the ROM's 18-entry table
+of handlers, a latent bug.) The ROM never reads 3D8h or 3D9h and draws no
+text itself, so the emulation's hardware must take those registers
+directly. Its 16 colours go in colour table entries 00h, 10h, … F0h, shown
+with the pel mask F0h. They are CGA's colours, slightly retuned: the greys
+(7 and 8) and the cyans (3 and 11) are a little green. The text emulation is
+shown at power-up.
+
+**Host protocol.** The main loop:
+
+1. waits until bit 5 of A0005h is 1, the PC's request;
+2. sets the busy bit (bit 4 of A0001h);
+3. carries out the opcode in mailbox byte 0, with its parameters from byte 1;
+4. writes a status to byte 0: 00 for done, 05 for an opcode it doesn't
+   know;
+5. waits until the request bit is 0 again, then clears the busy bit.
+
+That is exactly the handshake of AutoCAD's driver, if bit 5 of A0005h is
+bit 6 of the PC's 3D8h and the busy bit is bit 4 of its 3DAh. The ROM's own
+opcodes:
+
+| Bytes | What the ROM does |
+| --- | --- |
+| `00` x p1 p2 p3 a (3 bytes) | keeps p1–p3 and a for the loaded program (x is ignored). Replies with the load address 200600h in bytes 1–3, low byte first, and the status at 200038h (0 after power-up) |
+| `01` n a (3 bytes, low byte first) d1 … dn | copies the n bytes (1 to 255) to address a. Writes no status |
+| `31` m, or `37` m | if anything has been loaded: status 00; with m = 4, reloads the text colours; then jumps to the address stored at 200600h. If nothing has been loaded, status 05 |
+| `40` | shows the text emulation (status 00) |
+| `41` | shows the graphics, with the colours at 200052h (status 00) |
+| `B0` | an inquiry. Replies in bytes 1–14: the model (1 for 16 colours, 3 for 256), 34h, 34h (ASCII "44", perhaps a version), the width 640 and the height 480 (2 bytes each, low byte first), the bits a pel (4 or 8), and the six bytes at ROM 400h. Status 00 |
+| anything else | status 05 |
+
+So the start of AutoCAD's driver, `31 03`, starts the loaded program: a
+program loaded with `01` that begins with its own start address, at
+200600h. `40` and `41` work without it; all the other commands are the
+loaded program's.
+
+**Interrupts.** 251: the PC wrote its CRTC (above). 252: presumably the
+frame (vertical retrace) interrupt: a copy of the handler in RAM, with 512
+bytes of `NOP`s that the loaded program can patch and a countdown that runs
+while the graphics are shown. 254: a stub in RAM that only returns until
+the loaded program replaces it. The others only return.
+
+**Library.** For the loaded program; nothing in the ROM uses it:
+
+- an 8 × 12 font of 256 characters at 1F40h, and an 8 × 16 font of 256
+  characters at 2B40h–3B3Fh (80h–FFh first, then 00h–7Fh), both with the
+  bits mirrored;
+- a stroke font, from 3B50h;
+- floating point, with sine, cosine and arc tangent (constants at
+  1782h–17CDh);
+- about 20 drawing routines: points, rectangles, clearing, the clip window,
+  the colours;
+- a routine that builds a default 256-colour table.
+
+Two slips show that the library was linked for another memory map: its
+drawing routines write to 7ACh–7ADh and its floating point keeps error flags
+at 1666h–1669h, both in ROM.
+
+#### Switches, jumpers and PGC compatibility
+
+- **The boards have no jumpers, and the ROMs read no switches or other
+  settings.** The PC-side addresses (BC000h, 3D8h, 3DAh, and whatever
+  answers at C6000h) are therefore fixed, unless the board has a switch
+  that only its PC-side logic sees.
+- **The inputs the ROMs can't explain:**
+  - on the M-16, bits 1–3 of 100015h, which the power-on test allows to be
+    anything and nothing else reads;
+  - on the M-16E, bit 1 of A0005h, which picks the text emulation's
+    vertical adjust: 1 line or 4. With no jumpers on the board, it may be
+    something the PC sets, such as a bit of its 3D8h.
+- **16 or 256 colours.** The M-16's ROM 2.1 is 4 bits a pel throughout:
+  nothing in it selects 8. The M-16E's ROM finds the M-256E's extra planes
+  by testing them, so it depends on what is fitted, not on a setting.
+- **No PGC emulation in either ROM.** Neither has the PGC's command names,
+  reads a PGC communication area (no ring pointers at 300h and 301h, no
+  type byte at 3F8h) or answers in one. Their only command interpreters
+  are Verticom's own. `pgcimg -d` found RAM at C6000h on both boards; the
+  ROMs can't show whether that is the mailbox or something else. Since
+  neither ROM has any PGC code, PGC compatibility, if Verticom offered it,
+  could only have been a program loaded into the board, as VERT.COM is.
+
+#### Checking on a board
+
+This DEBUG session, on an M-16E, asks the ROM for its `B0` inquiry. It
+assumes the PC's text mode is the usual one, with 29h at 40:65 (check with
+`-d 40:65 l1`); 69h is that with bit 6 set:
+
+```text
+debug
+-e bc00:0 b0
+-o 3d8 69
+-i 3da
+-d bc00:0 l10
+-o 3d8 29
+-i 3da
+-q
+```
+
+If the notes above are right, the first `i 3da` shows bit 4 set, the dump
+starts `00 01 34 34 80 02 E0 01 04`, and the second `i 3da` shows bit 4
+clear. On the M-16 (ROM 2.1), `-e bc00:0 82 50 00` in place of the first
+line asks for the power-on result: the dump should then start `C1 00` if
+the tests passed. On either board, `-e bc00:f 5a` followed by
+`-d c600:f l1` shows whether the RAM at C6000h is the mailbox: it is if
+that reads 5A.
