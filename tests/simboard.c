@@ -156,6 +156,7 @@ static unsigned char ram[0x18000];      /* M-16: 10000-17FFF; M-16E: 200000-217F
 static unsigned long loaded;            /* bytes loaded */
 static int loaded_ok;                   /* M-16E: [200039h] */
 static unsigned rx, ry, rows_ok;        /* where C4 goes on */
+static unsigned px, py;                 /* the engine's position (C7-CB) */
 static unsigned colours16(void) { return kind == M256E ? 256 : 16; }
 
 static void vt_init(void)
@@ -199,12 +200,28 @@ static void put_pel(unsigned x, unsigned y, unsigned v)
     drawn = 1;
 }
 
-/* PGCIMG's program: commands C0-C6 (at byte 1 on the M-16).  0 when the
+static unsigned get_pel(unsigned x, unsigned y)
+{
+    if (x >= 640 || y >= 480) { problem("pel read outside the screen"); return 0; }
+    return fb[y * W + x];
+}
+
+/* The replies to C7, C9, CA and CB: the position as the engine reads it
+ * back, X in its internal form. */
+static void vt_where(void)
+{
+    unsigned X = px / 5 * 8 + px % 5;
+    w68(1, X & 255); w68(2, X >> 8); w68(3, py & 255); w68(4, py >> 8 & 3); w68(5, 1);
+}
+
+static unsigned w16(unsigned k) { return b68(k) | b68(k + 1) << 8; }
+
+/* PGCIMG's program: commands C0-CC (at byte 1 on the M-16).  0 when the
  * opcode is not one of them: the ROM then takes it. */
 static int vt_prog(void)
 {
-    unsigned h = kind == M16, op = b68(h), a = h + 1, n, i, s1 = 0, s2 = 0;
-    if (op < 0xC0 || op > 0xC6) { prog = 0; return 0; }
+    unsigned h = kind == M16, op = b68(h), a = h + 1, n, i, s1 = 0, s2 = 0, k;
+    if (op < 0xC0 || op > 0xCC) { prog = 0; return 0; }
     n = b68(a);
     switch (op) {
     case 0xC0:
@@ -225,9 +242,11 @@ static int vt_prog(void)
         }
         break;
     case 0xC2:
+    case 0xCC:
         if (n >= colours16()) problem("clear to a colour beyond the board's");
         memset(fb, n, W * H);
         rows_ok = 0;
+        w68(1, op == 0xCC);
         break;
     case 0xC3:
         rx = b68(a + 1) | b68(a + 2) << 8;
@@ -245,6 +264,45 @@ static int vt_prog(void)
     case 0xC6:
         prog = 0;
         snapshot();
+        break;
+    case 0xC7:
+        px = w16(a);
+        py = w16(a + 2) & 0x3FF;
+        vt_where();
+        break;
+    case 0xC8:
+        px = w16(a + 1);
+        py = w16(a + 3) & 0x3FF;
+        if (n > boxn68 - 1 - h) problem("C8: more pels than the mailbox holds");
+        for (i = 0; i < n; ++i) w68(1 + i, get_pel(px++, py));
+        break;
+    case 0xC9:
+        k = n;
+        n = b68(a + 1);
+        if (k != 15 && k != 5 && k != 20 && k != 60) problem("C9: a pel port not modelled");
+        for (i = 0; i < n; ++i) {
+            px += k == 15 ? 1 : k == 5 ? -1 : 0;
+            py += k == 60 ? 1 : k == 20 ? -1 : 0;
+        }
+        vt_where();
+        break;
+    case 0xCA:
+        put_pel(px, py, n);
+        vt_where();
+        break;
+    case 0xCB:
+        k = w16(a + 4);                         /* the command */
+        if ((k & 7) != 6) problem("CB: an engine operation not modelled");
+        else {
+            unsigned m = w16(a), w = w16(a + 2) & 0x3FF, y;
+            if (m & 8) w *= 5;
+            for (y = py; y < py + (k >> 3); ++y)
+                for (i = px; i < px + w && i < 640; ++i)
+                    put_pel(i, y, b68(a + 8));
+            py += (k >> 3) - 1;
+        }
+        vt_where();
+        w68(6, 0); w68(7, 0);
         break;
     }
     if ((op == 0xC1 || op == 0xC3 || op == 0xC4) && a + 1 + (op == 0xC1 ? 2 : op == 0xC3 ? 4 : 0) + n > boxn68)

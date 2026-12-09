@@ -43,7 +43,7 @@ typedef unsigned long u32;
 /* Major.minor.patch: the patch number goes up with every pushed code
  * change, and after 99 the minor number goes up instead (0.1.99 is
  * followed by 0.2.0). */
-#define VERSION "0.1.21"
+#define VERSION "0.1.22"
 
 #define MAXSCR 2048             /* the largest screen side handled */
 #define MAXW 16000U             /* widest picture: an RGB row fits 64 KB */
@@ -1734,8 +1734,9 @@ static int vt_rom(const u8 *b, unsigned n, u8 *r, unsigned ticks)
     return ok;
 }
 
-/* A command for PGCIMG's program: vt_buf[0] to [n-1].  It answers A5h. */
-static int vt_send(unsigned n)
+/* A command for PGCIMG's program: vt_buf[0] to [n-1].  It answers A5h,
+ * within 'ticks'. */
+static int vt_sendt(unsigned n, unsigned ticks)
 {
     unsigned i;
     if (dead)
@@ -1744,12 +1745,26 @@ static int vt_send(unsigned n)
         RAW_POKEB(0, 0x80);
     for (i = 0; i < n; ++i)
         RAW_POKEB(vt_hdr + i, vt_buf[i]);
-    if (!vt_go(SECONDS(2)) || RAW_PEEKB(0) != 0xA5) {
+    if (!vt_go(ticks) || RAW_PEEKB(0) != 0xA5) {
         note("  no answer to command %02X\n", vt_buf[0]);
         dead = 1;
         return 0;
     }
     return 1;
+}
+
+static int vt_send(unsigned n)
+{
+    return vt_sendt(n, SECONDS(2));
+}
+
+/* x and y, 2 bytes each, low first, into vt_buf from byte b. */
+static void vt_xy(unsigned b, unsigned x, unsigned y)
+{
+    vt_buf[b] = (u8)x;
+    vt_buf[b + 1] = (u8)(x >> 8);
+    vt_buf[b + 2] = (u8)y;
+    vt_buf[b + 3] = (u8)(y >> 8);
 }
 
 /* How much of the mailbox the PC sees: 16 to 256 bytes that keep what
@@ -1851,6 +1866,169 @@ static int vt_echo(unsigned n, u8 *info)
     return RAW_PEEKB(1) == s && RAW_PEEKB(2) == t;
 }
 
+/* pgcimg -d: test the drawing engine through PGCIMG's program, and
+ * report what it finds (hardware.md, under "Testing the drawing
+ * engine").  The replies to C7, C9, CA and CB: X (the engine's form of
+ * x) and Y, as the engine reads its position back. */
+static unsigned vt_X, vt_Y;
+
+static int vt_at(void)
+{
+    vt_X = RAW_PEEKB(1) | (unsigned)RAW_PEEKB(2) << 8;
+    vt_Y = (RAW_PEEKB(3) | (unsigned)RAW_PEEKB(4) << 8) & 0x3FF;
+    return 1;
+}
+
+static int vt_pos(unsigned x, unsigned y)
+{
+    vt_buf[0] = 0xC7;
+    vt_xy(1, x, y);
+    return vt_send(5) && vt_at();
+}
+
+static int vt_steps(unsigned k, unsigned n)
+{
+    vt_buf[0] = 0xC9;
+    vt_buf[1] = (u8)k;
+    vt_buf[2] = (u8)n;
+    return vt_send(3) && vt_at();
+}
+
+static void vt_put(unsigned x, unsigned y, unsigned c)
+{
+    vt_buf[0] = 0xC3;
+    vt_buf[1] = 1;
+    vt_xy(2, x, y);
+    vt_buf[6] = (u8)c;
+    vt_send(7);
+}
+
+static unsigned vt_get(unsigned x, unsigned y)
+{
+    vt_buf[0] = 0xC8;
+    vt_buf[1] = 1;
+    vt_xy(2, x, y);
+    return vt_send(6) ? RAW_PEEKB(1) & (scr_colours - 1) : 99;
+}
+
+/* The pels at a few places, after a fill or a clear. */
+static void vt_spots(void)
+{
+    static const unsigned short at[8][2] = {
+        { 0, 0 }, { 639, 0 }, { 320, 64 }, { 320, 100 }, { 100, 128 },
+        { 5, 300 }, { 600, 479 }, { 320, 240 }
+    };
+    unsigned i;
+    note(" pels");
+    for (i = 0; i < 8; ++i)
+        note(" %u", vt_get(at[i][0], at[i][1]));
+    note("\n");
+}
+
+static void vt_fill(unsigned mode, unsigned width, unsigned go, unsigned f, unsigned c,
+                    unsigned waits)
+{
+    unsigned n;
+    if (!vt_pos(0, 0))
+        return;
+    vt_buf[0] = 0xCB;
+    vt_buf[1] = (u8)mode;
+    vt_buf[2] = (u8)(mode >> 8);
+    vt_buf[3] = (u8)width;
+    vt_buf[4] = (u8)(width >> 8);
+    vt_buf[5] = (u8)go;
+    vt_buf[6] = (u8)(go >> 8);
+    vt_buf[7] = (u8)f;
+    vt_buf[8] = 0;
+    vt_buf[9] = (u8)c;
+    vt_buf[10] = (u8)waits;
+    if (!vt_sendt(11, SECONDS(5)) || !vt_at())
+        return;
+    n = RAW_PEEKB(6) | (unsigned)RAW_PEEKB(7) << 8;
+    note("    fill: mode %04X width %04X command %04X colour %u, %u waits:"
+         " busy for %u reads, ends at (%u,%u);", mode, width, go, c, waits, n, vt_X, vt_Y);
+    vt_spots();
+}
+
+static void vt_probe(void)
+{
+    static const unsigned short ys[] = {
+        0, 1, 2, 4, 8, 16, 32, 63, 64, 65, 127, 128, 129, 191, 192, 255,
+        256, 319, 320, 383, 384, 447, 448, 479, 480, 511
+    };
+    static const unsigned short xs[] = {
+        1, 4, 5, 6, 9, 10, 127, 128, 255, 256, 320, 511, 512, 600, 639
+    };
+    static const unsigned short ybase[2] = { 0, 351 }, xbase[2] = { 0, 600 };
+    unsigned i, b, k, v, w;
+
+    note("  testing the drawing engine:\n");
+    note("    position set at (0,y), read back as X,Y:");
+    for (i = 0; i < sizeof ys / sizeof ys[0]; ++i) {
+        if (!vt_pos(0, ys[i]))
+            return;
+        note("%s %u:%u,%u", i % 8 ? "" : "\n     ", ys[i], vt_X, vt_Y);
+    }
+    note("\n    position set at (x,10), read back as X,Y (X should be x/5*8 + x%%5):");
+    for (i = 0; i < sizeof xs / sizeof xs[0]; ++i) {
+        if (!vt_pos(xs[i], 10))
+            return;
+        note("%s %u:%u,%u", i % 8 ? "" : "\n     ", xs[i], vt_X, vt_Y);
+    }
+    note("\n    pels at (200,64k+7), k = 0-7, written 1-8, read back:");
+    for (k = 0; k < 8; ++k)
+        vt_put(200, 64 * k + 7, k + 1);
+    for (k = 0; k < 8; ++k)
+        note(" %u", vt_get(200, 64 * k + 7));
+    note("\n");
+    for (i = 0; i < 2; ++i) {
+        note("    y bits b from (300,%u): pels 1 there and 2 at y xor 2^b read back as"
+             " (should be 12):", ybase[i]);
+        for (b = 0; b < 9 && !dead; ++b) {
+            vt_put(300, ybase[i], 1);
+            vt_put(300, ybase[i] ^ 1 << b, 2);
+            v = vt_get(300, ybase[i]);
+            w = vt_get(300, ybase[i] ^ 1 << b);
+            note(" %u:%u%u", b, v, w);
+        }
+        note("\n");
+    }
+    for (i = 0; i < 2; ++i) {
+        note("    x bits b from (%u,20), the same:", xbase[i]);
+        for (b = 0; b < 10 && !dead; ++b) {
+            if ((xbase[i] ^ 1 << b) > 639)
+                continue;
+            vt_put(xbase[i], 20, 1);
+            vt_put(xbase[i] ^ 1 << b, 20, 2);
+            v = vt_get(xbase[i], 20);
+            w = vt_get(xbase[i] ^ 1 << b, 20);
+            note(" %u:%u%u", b, v, w);
+        }
+        note("\n");
+    }
+    note("    steps (should end at 0,64; 0,0; 0,63; 160,0):");
+    if (vt_pos(0, 0) && vt_steps(60, 64))       /* y + 1 */
+        note(" %u,%u;", vt_X, vt_Y);
+    if (vt_pos(0, 64) && vt_steps(20, 64))      /* y - 1 */
+        note(" %u,%u;", vt_X, vt_Y);
+    if (vt_pos(0, 64) && vt_steps(20, 1))
+        note(" %u,%u;", vt_X, vt_Y);
+    if (vt_pos(0, 0) && vt_steps(15, 100))      /* x + 1 */
+        note(" %u,%u", vt_X, vt_Y);
+    note("\n    pels at (0,0) (639,0) (320,64) (320,100) (100,128) (5,300) (600,479)"
+         " (320,240), after:\n");
+    vt_fill(0x1038, 0x480, 480 * 8 + 6, 0x88, 5, 0);    /* as the ROM clears */
+    vt_fill(0x1038, 0x480, 480 * 8 + 6, 0x88, 6, 10);   /* the same, given time */
+    vt_fill(0x1030, 0x680, 480 * 8 + 6, 0x00, 9, 10);   /* widths in pels */
+    vt_fill(0x0038, 0x480, 480 * 8 + 6, 0x88, 10, 10);  /* no clipping */
+    vt_buf[0] = 0xCC;                                    /* every pel */
+    vt_buf[1] = 3;
+    if (vt_sendt(2, SECONDS(10))) {
+        note("    every pel written with colour 3:");
+        vt_spots();
+    }
+}
+
 static int vt_open(void)
 {
     static const u8 status[3] = { 0x82, 0x50, 0x00 }, inquiry[1] = { 0xB0 };
@@ -1926,6 +2104,8 @@ static int vt_open(void)
     vt_text = info[0] == 4;
     note("  running; it uses %u bytes of mailbox; it showed %s\n", vt_box,
          vt_text ? "its text emulation" : "its graphics");
+    if (opt_debug)
+        vt_probe();
     return 1;
 }
 
@@ -1949,7 +2129,9 @@ static void vt_start(unsigned bg)
 {
     vt_buf[0] = 0xC2;           /* clear to bg */
     vt_buf[1] = (u8)bg;
-    vt_send(2);
+    if (vt_sendt(2, SECONDS(10)) && RAW_PEEKB(1))
+        note("  the engine's fill did not clear the screen: PGCIMG's program "
+             "wrote every pel instead\n");
     vt_buf[0] = 0xC5;           /* show the graphics */
     vt_send(1);
 }

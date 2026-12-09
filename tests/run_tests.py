@@ -665,6 +665,35 @@ def verticom_boards():
     rc, msg, shot = run("m16e", p8, extra={"SIMVERT": "1"})
     report(rc == 1 and "VERT.COM" in msg, "Verticom with VERT.COM loaded", "m16e",
            "message given" if "VERT.COM" in msg else "", msg)
+    # pgcimg -d tests the drawing engine first; then the picture as usual.
+    for k in ("m16", "m16e", "m256e"):
+        rc, msg, shot = run(k, p8, "-d")
+        miss = [w for w in ENGINE_OK if w not in msg]
+        ok = rc == 0 and not miss and "problems 0" in msg
+        if ok:
+            frac, worst = compare(shot, expected(k, 300, 200, "index", pixels(q8), pal3, pal_n=ncol))
+            ok = frac == 0
+        report(ok, "Verticom -d: engine test", k, "missing: %s" % miss[0] if miss else "", msg)
+
+
+# What pgcimg -d reports from a drawing engine that works as the ROMs show.
+ENGINE_OK = ["testing the drawing engine:",
+             " 0:0,0 1:0,1 2:0,2 4:0,4 8:0,8 16:0,16 32:0,32 63:0,63",
+             " 64:0,64 65:0,65 127:0,127 128:0,128 129:0,129 191:0,191 192:0,192 255:0,255",
+             " 1:1,10 4:4,10 5:8,10 6:9,10 9:12,10 10:16,10 127:202,10 128:203,10",
+             "written 1-8, read back: 1 2 3 4 5 6 7 8",
+             "from (300,0): pels 1 there and 2 at y xor 2^b read back as (should be 12):"
+             " 0:12 1:12 2:12 3:12 4:12 5:12 6:12 7:12 8:12",
+             "from (300,351): pels 1 there and 2 at y xor 2^b read back as (should be 12):"
+             " 0:12 1:12 2:12 3:12 4:12 5:12 6:12 7:12 8:12",
+             "x bits b from (0,20), the same: 0:12 1:12 2:12 3:12 4:12 5:12 6:12 7:12 8:12 9:12",
+             "x bits b from (600,20), the same: 0:12 1:12 2:12 3:12 4:12 5:12 6:12 9:12",
+             "(should end at 0,64; 0,0; 0,63; 160,0): 0,64; 0,0; 0,63; 160,0",
+             "colour 5, 0 waits: busy for 0 reads, ends at (0,479); pels 5 5 5 5 5 5 5 5",
+             "colour 6, 10 waits: busy for 0 reads, ends at (0,479); pels 6 6 6 6 6 6 6 6",
+             "colour 9, 10 waits: busy for 0 reads, ends at (0,479); pels 9 9 9 9 9 9 9 9",
+             "colour 10, 10 waits: busy for 0 reads, ends at (0,479); pels 10 10 10 10 10 10 10 10",
+             "every pel written with colour 3: pels 3 3 3 3 3 3 3 3"]
 
 
 def verticom_firmware(vroms, exe):
@@ -691,18 +720,22 @@ def verticom_firmware(vroms, exe):
                       ("16-byte mailbox", ["--mailbox", "16"], "vtrgb.bmp")]
         if k != "m16":
             cases += [("graphics shown at first", ["--graphics"], "vtrgb.bmp")]
+        cases += [("-d: engine test", ["-d"], "vtrgb.bmp")]
         for what, opts, pic in cases:
             out = os.path.join(T, "vt.ppm")
             if os.path.exists(out):
                 os.remove(out)
+            args = opts if opts[:1] == ["-d"] else []
+            opts = [] if args else opts
             p = subprocess.run([sys.executable, "-I", tool, "--roms", vroms, "--board", k, "--out", out] +
-                               opts + [os.path.abspath(exe), "-v", pic],
+                               opts + [os.path.abspath(exe), "-v"] + args + [pic],
                                cwd=T, capture_output=True, text=True)
             msg = p.stdout + p.stderr
             runs = int(opts[1]) if opts[:1] == ["--runs"] else 1
             ok = (p.returncode == 0 and "PROBLEM" not in msg and
                   all("run %d: exit 0" % r in msg for r in range(1, runs + 1)) and
-                  ("power-on test result 0" in msg if k == "m16" else True))
+                  ("power-on test result 0" in msg if k == "m16" else True) and
+                  all(w in msg for w in (ENGINE_OK if args else [])))
             note = ""
             if ok:
                 frac, worst = compare(pixels(Image.open(out).convert("RGB")), exps[pic])

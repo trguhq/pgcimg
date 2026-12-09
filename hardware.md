@@ -896,10 +896,11 @@ that reads 5A.
 
 PGCIMG drives all three boards with a 68000 program of its own,
 `m68k/vert.s`, which it loads into the board through the ROM. It is built
-twice from the one source, about 480 bytes for the M-16 and 650 for the
+twice from the one source, about 950 bytes for the M-16 and 1,130 for the
 M-16E and M-256E, and both are compiled into `pgcimg.exe` from `vert68k.h`.
 The program uses only what the ROMs show: the mailbox and handshake, the
-colour tables, and the drawing engine's pel port, fill and clip window.
+colour tables, and the drawing engine's pel port, fill, clip window and
+position read-back.
 
 **The PC's side** is AutoCAD's handshake (see `DSVERT.DRV` above): write
 the mailbox at BC000h, set bit 6 of 3D8h (keeping the BIOS's mode byte at
@@ -943,16 +944,26 @@ to byte 0 when it has finished.
 | --- | --- |
 | `C0` n d1 … dn | echo: replies with the sum of the n bytes and the sum of the running sums (bytes 1 and 2), what the board showed at first (byte 3: 3 the graphics, 4 the text emulation) and the bits a pel (byte 4) |
 | `C1` i n, then r g b for each | n colours from entry i, 8 bits a primary. The M-16 keeps the top 4 bits of each, through 20000h and 10000Bh. The M-16E and M-256E keep 6, in the ROM's copy at 200052h, and load the RAMDAC at once if the graphics are shown |
-| `C2` c | clears the screen to colour c with the engine's fill |
+| `C2` c | clears the screen to colour c with the engine's fill. It then reads back the pels at (0, 0), (639, 240) and (320, 479); if any is not c, it writes every pel instead. Byte 1 of the reply is 0, or 1 if it had to |
 | `C3` n x y p1 … pn | n pels (1 to 255) from x, y (2 bytes each, low byte first; y = 0 is the top line) through the pel port, stepping right |
 | `C4` n p1 … pn | n more pels, on from where the last ended |
 | `C5` | shows the graphics, as the ROM's `41` does. The M-16 shows only the graphics, so there it does nothing |
 | `C6` | goes back to the ROM's command loop |
+| `C7` x y | sets the position. Reply: the position as the engine reads it back, X from 300000h (in its internal form, x div 5 × 8 + x mod 5) and Y from 300002h, 2 bytes each, low byte first, then the status at 303015h |
+| `C8` n x y | reads n pels from x, y, stepping right. Reply: the pels |
+| `C9` k n | n reads at 302001h + 2k, each of which steps the position (k = 15: x + 1; 5: x − 1; 60: y + 1; 20: y − 1). Reply as `C7` |
+| `CA` c | writes c at the position, at 302001h, which doesn't step. Reply as `C7` |
+| `CB` m w g f l c d | an engine operation from the position: mode m, width w and command g (2 bytes each, low byte first), colour unit function f and logic l, colour c; then d waits of about 0.1 s. Reply as `C7`, then (bytes 6 and 7) how many times bit 0 of 303015h read 0 before it read 1: FFFFh if it never did |
+| `CC` c | clears the screen to colour c by writing every pel |
 | anything else | handed to the ROM, as if the program weren't there, so `pgcimg` finds the board again next time |
 
-Pels are written with the plane write mask FFh, mode 1020h, colour unit
-function 0 and logic 88h, the same as the ROMs' own pel writes; the clip
-window is the whole screen. At the end PGCIMG sends `C6`, and on the
+`C7` to `CC` are for `pgcimg -d`'s test of the drawing engine (below).
+
+At the start the program sets the engine up as the M-16E's ROM does at
+power-on: plane write mask and display mask FFh, 100015h and 3030A0h 0,
+the clip window the whole screen, then two reads of the pel port. Pels are
+written with mode 1020h, colour unit function 0 and logic 88h, the same as
+the ROMs' own pel writes. At the end PGCIMG sends `C6`, and on the
 M-16E and M-256E, `40` if the text emulation was shown at first.
 
 **What is not known** is the PC's side. For the M-16E it is inferred from
@@ -961,3 +972,69 @@ an assumption: its ROM takes a different format, answers by writing
 40000h, and is woken by interrupt 254, and PGCIMG takes these to be
 bit 4 of 3DAh and bit 6 of 3D8h, as on the M-16E. The DEBUG session under
 [Checking on a board](#checking-on-a-board) tests exactly this.
+
+#### On a real M-16E
+
+PGCIMG 0.1.21 found a real M-16E, loaded its program and drew a 640 × 480
+8-bit BMP. The colours, and each row's pels, were right, but the rows were
+not all on their own lines. The video shows this (it was the second run,
+and the screen capture lost the bottom 20 lines or so):
+
+- **Rows landed on the lines with bit 6 of y set.** PGCIMG sends a BMP's
+  rows from the bottom up, each once. Rows 448–479, 320–383 and 192–255
+  landed where they should. Rows 384–447 landed on 448–511, 256–319 on
+  320–383, and 128–191 on 192–255, over the rows already there. So each
+  of those 64-line bands was drawn twice, and lines 128–191, 256–319 and
+  384–447 were never drawn. Rows 0–127 did not show up on lines 0–127 in
+  the 2.5 s before the video ended, so where they went is not known.
+- **The clear did nothing.** The screen kept what the first run had left:
+  that run's picture, in the same bands, and between them stripes 2 lines
+  light and 2 lines dark. The stripes look like what the video RAM held at
+  power-on, so the ROM's own clear at start-up didn't take either.
+- **The picture started about 42 pels in** from the left of the captured
+  screen, and those 42 pels kept one colour on every line drawn. This may
+  be the capture rather than the board.
+
+The emulated board does none of this, so the board's engine works
+differently from what the ROMs suggest. 0.1.22 adds the test below to
+find out how, and makes the clear check itself (`C2`).
+
+#### Testing the drawing engine
+
+`pgcimg -d` on a Verticom board tests the drawing engine through PGCIMG's
+program before it shows the picture, and logs what it finds. On a board
+that works as the ROMs show, it reports:
+
+- **The position, set at (0, y)** for 26 values of y from 0 to 511, then
+  read back: each as `y:0,y`. Then at (x, 10) for 15 values of x: X is
+  then x div 5 × 8 + x mod 5, so `5:8,10` and `639:1020,10`. A bit of y
+  stuck at 1 would show here, if it is stuck in the engine's position.
+- **Eight pels,** at (200, 64k + 7) for k = 0 to 7, written 1 to 8 and
+  read back: `1 2 3 4 5 6 7 8`. Pels that land on one line read back the
+  same number.
+- **Bits of y and x:** for each bit b, a pel of 1 at (300, y0) and of 2 at
+  (300, y0 xor 2^b), then both read back: `b:12`. `b:22` means the two
+  land on one pel: bit b of y doesn't reach the bitmap. It is done from
+  y0 = 0 and 351 (bit 6 clear and set), and the same for x from (0, 20) and
+  (600, 20).
+- **Steps** through the pel port: 64 steps of y + 1 from (0, 0), 64 of
+  y − 1 from (0, 64), one of y − 1 from (0, 64), and 100 of x + 1 from
+  (0, 0), each read back: `0,64; 0,0; 0,63; 160,0`.
+- **Four fills** from (0, 0), and the pels at (0, 0), (639, 0), (320, 64),
+  (320, 100), (100, 128), (5, 300), (600, 479) and (320, 240) after each:
+  1. as the ROM clears, mode 1038h, width 480h, command F06h, function
+     88h, colour 5, at once;
+  2. the same with colour 6, after 10 waits, in case the engine takes a
+     while to start;
+  3. widths in pels instead of groups of 5: mode 1030h, width 680h
+     (400h + 640), function 0, colour 9;
+  4. as the first, without clipping (mode 0038h), colour 10.
+
+  Each reports how many times the engine read busy before it was done
+  (0 on the emulated board) and where it ended, (0, 479). Each should
+  leave all eight pels its colour.
+- **Every pel written** with colour 3 by `CC`, then the eight pels:
+  `3 3 3 3 3 3 3 3`.
+
+Then PGCIMG shows the picture as usual; if the fill doesn't clear the
+screen, `-d` says that the program wrote every pel instead.

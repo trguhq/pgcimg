@@ -41,8 +41,8 @@ at power-up, without switching the PC off.
 
 ## Download
 
-[downloads/pgcimg-0.1.21.zip](downloads/pgcimg-0.1.21.zip) holds `pgcimg.exe`
-0.1.21, built with OpenWatcom as described under [Building](#building), and
+[downloads/pgcimg-0.1.22.zip](downloads/pgcimg-0.1.22.zip) holds `pgcimg.exe`
+0.1.22, built with OpenWatcom as described under [Building](#building), and
 the license. Unzip it on the DOS machine (PKUNZIP 2.04g or later, or any
 unzip) and run `pgcimg`.
 
@@ -56,7 +56,7 @@ unzip) and run `pgcimg`.
 | VMI Image Manager 1024 (untested) | PGC commands at C6000h or C6400h | 1024 × 800 or 640 × 480, from its type byte | 8 bits a primary |
 | Matrox PG-641, PG-1024, PG-1281, PG2-1281 (PG Series 1) | LIB Shell commands at C600h or `PG1281` | as the board reports | as the board reports |
 | Verticom M-16 with ROM 2.1 (untested) | its own 68000 program, through the mailbox at BC000h and CGA ports 3D8h and 3DAh | 640 × 480, 16 colours | 4 bits a primary |
-| Verticom M-16E (untested) | the same | 640 × 480, 16 colours | 6 bits a primary |
+| Verticom M-16E (drawing not yet right) | the same | 640 × 480, 16 colours | 6 bits a primary |
 | Verticom M-256E (untested) | the same | 640 × 480, 256 colours | 6 bits a primary |
 
 PGCIMG first looks for a LIB Shell board, then for a Verticom M-series
@@ -88,12 +88,18 @@ reports (640 × 480 to 2048 × 2048).
   - **Afterwards** the M-16E and M-256E show their text emulation again if
     they showed it before. The colour table is not put back, and on the
     M-16 the picture stays on the screen.
-  - **Untested on real boards.** PGCIMG has run only on emulated boards
-    running the real ROMs (see [Testing](testing.md)). How the PC reaches
-    the board, the mailbox at BC000h and the two CGA port bits, comes from
-    AutoCAD's driver, whose commands are the M-16E ROM's. The M-16's ROM
-    takes another format, so that it is reached the same way is an
-    assumption. A `pgcimg -d` log from any of them would be welcome.
+  - **On a real M-16E,** 0.1.21 found the board, loaded its program and
+    drew a picture with the right colours, so the mailbox at BC000h and
+    the two CGA port bits are right there. But some 64-line bands of rows
+    landed 64 lines too low, and the screen was not cleared first (see
+    Verticom M-series firmware under [Hardware](hardware.md)). The emulated
+    boards, running the real ROMs, do neither (see [Testing](testing.md)).
+    `pgcimg -d` now tests the board's drawing engine before drawing and
+    logs what it finds; that log, from any of these boards, is what is
+    needed to fix it.
+  - **The M-16 and M-256E are untested.** The M-16's ROM takes another
+    format from the M-16E's, so that it is reached the same way is an
+    assumption.
 - **LIB Shell boards.** The LIB Shell board-side code must already be loaded,
   for example with `c:\pg\ls\pgdown1 c:\pg\ls\ls.out`, as [Matrox's software](https://archive.org/details/matrox-pg-series) describes. If the board is not at C600h, set its segment in the
   environment as for Matrox's own programs, for example `set PG1281=0xCE00`.
@@ -144,9 +150,9 @@ BMP. PNG checksums are not checked.
 
 ### Memory and speed
 
-PGCIMG uses no floating point. Loaded, it takes 75,248 bytes: 42.3 KB of code
-and 33 KB of tables, other data and stack. With the 256-byte PSP and all
-640 KB free, about 580 KB is left for picture buffers.
+PGCIMG uses no floating point. Loaded, it takes 78,514 bytes: 42.7 KB of code
+and 34 KB of tables, other data and stack. With the 256-byte PSP and all
+640 KB free, about 577 KB is left for picture buffers.
 
 The decoders never hold a whole picture. They decode a few rows at a time and
 send each one to the board. So the memory a picture needs depends on its
@@ -187,7 +193,7 @@ before touching the board:
 
 - **Rare JPEG sampling layouts.** If all three components are 1 × 2, the
   limit is about 11,200 pixels wide. For the largest legal MCU of 10 blocks,
-  it is about 13,400.
+  it is about 13,300.
 - **Machines with less free memory.** DOS and drivers usually leave 550 to
   620 KB. With 560 KB free, a 4:4:0 JPEG fits up to about 14,000 pixels wide.
   Everything else in the table still fits.

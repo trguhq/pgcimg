@@ -33,7 +33,9 @@ grey pictures on all three, and also cover:
 - an M-256E that shows its graphics at the start, not its text emulation;
 - a CGA or a VGA at BC000h and ports 3D8h and 3DAh, with or without a PGC:
   nothing must be found there, and the display memory must be put back;
-- a board running `VERT.COM`, which PGCIMG must name.
+- a board running `VERT.COM`, which PGCIMG must name;
+- `pgcimg -d`'s test of the drawing engine on all three, whose log must
+  show every position, pel, step and fill as the ROMs predict.
 
 To also run a DOS build on IBM's firmware, install the unicorn CPU emulator
 (`pip install unicorn`). Then give the tests the PGC ROMs and the program:
@@ -134,8 +136,10 @@ stops, reads past the mailbox, or draws in a way that isn't modelled.
 
 The tests show palette, true-colour and grey pictures on all three boards,
 and on the M-16 and M-16E also two runs in a row and a 16-byte mailbox, and
-on the M-16E and M-256E a board that shows its graphics at the start. The
-screens must be exact, and the M-16's power-on result must be 0.
+on the M-16E and M-256E a board that shows its graphics at the start. Each
+board also runs `pgcimg -d`, whose test of the drawing engine must log what
+the ROMs predict and leave the picture exact. The screens must be exact,
+and the M-16's power-on result must be 0.
 
 To run one case by hand:
 
@@ -172,9 +176,14 @@ On real hardware, PGCIMG has so far been tried on a 386:
 
 Still to be confirmed:
 
-- the Verticom M-16, M-16E and M-256E: above all the PC's side, the mailbox
-  at BC000h and the bits of 3D8h and 3DAh (see Verticom M-series firmware
-  under [Hardware](hardware.md), which has a DEBUG session to check them);
+- the Verticom M-16E: 0.1.21 reached it through the mailbox at BC000h and
+  the bits of 3D8h and 3DAh and drew in the right colours, but some bands
+  of rows landed 64 lines low and the clear did nothing (see On a real
+  M-16E under [Hardware](hardware.md)). A `pgcimg -d` log of 0.1.22's
+  engine test should show why;
+- the Verticom M-16 and M-256E: above all the PC's side on the M-16 (see
+  Verticom M-series firmware under [Hardware](hardware.md), which has a
+  DEBUG session to check it);
 - the VMI Image Manager 1024;
 - the other PGC-compatible Matrox boards, and Matrox's `LUTX` colours;
 - the PG2-1281 and the other LIB Shell boards;
