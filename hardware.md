@@ -524,7 +524,9 @@ In short:
 
 - **Neither ROM draws on its own.** Each runs the board's side of the host
   interface and the emulation of the PC's text screen, and holds a library:
-  drawing routines, fonts, a stroke font, floating point. Verticom's drawing
+  drawing routines, fonts, a stroke font, floating point. (Every routine of
+  both ROMs is listed in [Verticom ROM routines](verticom-routines.md).)
+  Verticom's drawing
   commands, the ones AutoCAD sends, belong to a program that the PC loads
   into the board first. The M-16's ROM names it: "Please insure that
   VERT.COM is included in your CONFIG.SYS file". Version 2.1 never shows
@@ -698,25 +700,30 @@ This loop reads numbers high byte first, in packets of at most 15 bytes. So
 AutoCAD's driver (192-byte commands, low byte first, no header) can't be
 talking to it as it stands: VERT.COM must bring its own loop.
 
-Several ROM routines read their parameters from 1021Ah like command
+About 40 ROM routines read their parameters from 1021Ah like command
 handlers, though nothing in the ROM calls them. The opcodes they would have
-are set by the loaded table, so the guesses below are only guesses:
+are set by the loaded table, so the guesses below are only guesses. The
+table shows the main ones; [Verticom ROM routines](verticom-routines.md#commands)
+lists them all.
 
 | Routine | Parameters | What it does | Perhaps |
 | --- | --- | --- | --- |
 | 75FCh | x, y | moves to x, y | `60` |
-| 6CB4h | x, y | a point at x, y | `62` |
+| 751Ch | x, y | a point at x, y | `62` |
 | 6C14h | x, y | a line from the current point, which moves to its end | `64` |
-| 6738h | m (1–12h) | the drawing mode | `9C` |
+| 6CB4h | x, y | the same, with only the translation applied to x, y | `64` |
+| 5114h | x, y | a filled rectangle from the current point | `68` |
+| 688Ah | x1, y1, x2, y2, x3, y3, flags, n, colour | copies a rectangle | `83` |
+| 6738h | m (1–12h) | the drawing mode: 4 replaces, 7 XORs | `9C` |
 | 66C0h | i, w | a colour or attribute word | `96`, `98` |
-| 70C2h | s (0–12) | the line style; 0 is solid | `96` |
-| BEAh | i, –, r, g, b | one colour table entry, from the low 4 bits of r, g and b | `92` |
+| 70C2h | w, s (0–12), L, pattern | the line width and style; style 0 is solid | `96` |
+| BEAh | i, –, r, g, b | one colour table entry: r, g and b, 4 bits each | `92` |
 | C56h | –, then r, g, b … | colour table entries 0, 1, 2 … | |
 | C2Eh | a, b | the colour unit's background (100001h) and drawing colour (100003h) | |
 | C9Eh | a | the colour unit's 100009h | |
 | CB0h | – | swaps the background and drawing colours | |
 | 79E6h, 7A3Ah | 4 numbers | the window and the viewport | |
-| 6C2h, 790h | points and radii | circles and arcs, in floating point | |
+| 6C2h, 790h | points and radii | set up arcs, in floating point, but draw nothing | |
 | 3374h | x, y | replies with the colour of the pel at x, y | |
 | 332Ah, 334Ch | x | reply with x converted between pels and 0–32767 | |
 | 33CAh | – | replies FFh if the last point or line was clipped | |
@@ -732,7 +739,7 @@ the bitmap only and drives no other display hardware, so the M-16
 presumably shows the PC's text this way, drawing each character as it
 arrives. What sends these requests, the board's logic or a program on the
 PC, the ROM can't show. A stroke
-font (2C38h–32F7h) is there for the loaded program; nothing in the ROM uses
+font (2C48h–32F3h) is there for the loaded program; nothing in the ROM uses
 it.
 
 #### M-16E
@@ -827,11 +834,11 @@ the loaded program replaces it. The others only return.
 - an 8 × 12 font of 256 characters at 1F40h, and an 8 × 16 font of 256
   characters at 2B40h–3B3Fh (80h–FFh first, then 00h–7Fh), both with the
   bits mirrored;
-- a stroke font, from 3B50h;
-- floating point, with sine, cosine and arc tangent (constants at
-  1782h–17CDh);
+- the M-16's stroke font, at 3B52h–41FDh;
+- floating point, with square root, powers, sine, cosine and tangent
+  (constants at 1782h–17CDh): the same code as the M-16's;
 - about 20 drawing routines: points, rectangles, clearing, the clip window,
-  the colours;
+  the colours (listed in [Verticom ROM routines](verticom-routines.md));
 - a routine that builds a default 256-colour table.
 
 Two slips show that the library was linked for another memory map: its

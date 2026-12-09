@@ -309,7 +309,8 @@ code.
   mailbox at BC000h and the handshake on ports 3D8h and 3DAh.
 - **The Verticom M-16 (ROM 2.1) and M-16E firmware**, read from the boards'
   EPROMs and examined by disassembly (see Verticom M-series firmware under
-  [Hardware](hardware.md)). PGCIMG's 68000 program uses the boards' drawing
+  [Hardware](hardware.md), and every routine in
+  [Verticom ROM routines](verticom-routines.md)). PGCIMG's 68000 program uses the boards' drawing
   engine, colour tables and host protocols as the ROMs do, and
   `tests/verticom.py` runs the ROMs themselves.
 - **Inflate** decodes Huffman codes by the method of Mark Adler's `puff.c`
