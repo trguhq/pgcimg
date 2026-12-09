@@ -413,8 +413,7 @@ has a 4-byte coordinate (`IMAGEW`'s row and columns are 2 bytes on every
 board), so the Image Manager's 2-byte coordinates make no difference.
 Whether the board takes commands through IBM's ring and answers through
 IBM's reply ring, as PGCIMG needs, is still unknown: if it doesn't, PGCIMG
-doesn't find it. `pgcimg -d` shows the type byte at 3FAh and the bytes at
-330h–331h.
+doesn't find it.
 
 #### Verticom H-series: H16 and H256 (`DSVRTH.DRV`)
 
@@ -867,31 +866,6 @@ at 1666h–1669h, both in ROM.
   neither ROM has any PGC code, PGC compatibility, if Verticom offered it,
   could only have been a program loaded into the board, as VERT.COM is.
 
-#### Checking on a board
-
-This DEBUG session, on an M-16E, asks the ROM for its `B0` inquiry. It
-assumes the PC's text mode is the usual one, with 29h at 40:65 (check with
-`-d 40:65 l1`); 69h is that with bit 6 set:
-
-```text
-debug
--e bc00:0 b0
--o 3d8 69
--i 3da
--d bc00:0 l10
--o 3d8 29
--i 3da
--q
-```
-
-If the notes above are right, the first `i 3da` shows bit 4 set, the dump
-starts `00 01 34 34 80 02 E0 01 04`, and the second `i 3da` shows bit 4
-clear. On the M-16 (ROM 2.1), `-e bc00:0 82 50 00` in place of the first
-line asks for the power-on result: the dump should then start `C1 00` if
-the tests passed. On either board, `-e bc00:f 5a` followed by
-`-d c600:f l1` shows whether the RAM at C6000h is the mailbox: it is if
-that reads 5A.
-
 #### PGCIMG's program
 
 PGCIMG drives all three boards with a 68000 program of its own,
@@ -966,12 +940,11 @@ written with mode 1020h, colour unit function 0 and logic 88h, the same as
 the ROMs' own pel writes. At the end PGCIMG sends `C6`, and on the
 M-16E and M-256E, `40` if the text emulation was shown at first.
 
-**What is not known** is the PC's side. For the M-16E it is inferred from
-AutoCAD's driver, whose commands are the M-16E ROM's. For the M-16 it is
-an assumption: its ROM takes a different format, answers by writing
-40000h, and is woken by interrupt 254, and PGCIMG takes these to be
-bit 4 of 3DAh and bit 6 of 3D8h, as on the M-16E. The DEBUG session under
-[Checking on a board](#checking-on-a-board) tests exactly this.
+**The PC's side** comes from AutoCAD's driver, whose commands are the
+M-16E ROM's, and a real M-16E answers it (below). For the M-16 it is an
+assumption: its ROM takes a different format, answers by writing 40000h,
+and is woken by interrupt 254, and PGCIMG takes these to be bit 4 of 3DAh
+and bit 6 of 3D8h, as on the M-16E.
 
 #### On a real M-16E
 
@@ -992,12 +965,40 @@ and the screen capture lost the bottom 20 lines or so):
   light and 2 lines dark. The stripes look like what the video RAM held at
   power-on, so the ROM's own clear at start-up didn't take either.
 - **The picture started about 42 pels in** from the left of the captured
-  screen, and those 42 pels kept one colour on every line drawn. This may
-  be the capture rather than the board.
+  screen, and those 42 pels kept one colour on every line drawn.
 
-The emulated board does none of this, so the board's engine works
-differently from what the ROMs suggest. 0.1.22 adds the test below to
-find out how, and makes the clear check itself (`C2`).
+PGCIMG 0.1.22's test of the drawing engine (below) shows why: **the board
+is faulty.** Bit 6 of its drawing engine's bus is stuck at 1, so every
+value the 68000 writes to the engine, and every value it reads from it,
+has bit 6 set:
+
+- **Every position set read back with bit 6 set,** in X and Y alike, for
+  all 41 positions tried: (0, 0) as `64,64`, (0, 128) as `64,192`,
+  (0, 384) as `64,448`, (1, 10) as `65,74` and (255, 10) as `472,74`
+  (X 408 with bit 6 set). Positions that already had bit 6 set read back
+  as they should.
+- **Pels set at y and at y with bit 6 set landed on one pel:** of eight
+  pels written 1 to 8 at (200, 64k + 7), the pairs from y = 135 up read
+  back as `4 4 6 6 8 8`.
+- **The four fills each ended after 22 reads of the busy bit,** far too
+  soon for a whole screen, and the pels read back after them were not
+  their colour. With bit 6 set in its mode, width and command, the engine
+  is probably not doing what was asked.
+- **Pels did not read back reliably** after they were written, and reads
+  through the stepping ports did not step the position as they should.
+  The fault on bit 6 doesn't explain these, so the board may have more
+  than one.
+
+So a position can only be set with bit 6 of X (bit 3 of x's 5-pel group)
+and of y set. Writing on from there works, which is why each row's pels were right but rows landed
+up to 64 lines low and up to 40 pels to the right. An emulated board with
+that one fault gives the same position read-backs, value for value, and
+the same picture as the video. The likely cause is an open connection on
+that bit (an unconnected TTL input reads as 1), a poor socket contact or a
+failed bus buffer. PGCIMG does not work around it.
+
+What this board does show is that the PC's side is right on the M-16E:
+PGCIMG found it, loaded and ran its program, and set its colours.
 
 #### Testing the drawing engine
 

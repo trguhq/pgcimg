@@ -56,7 +56,7 @@ unzip) and run `pgcimg`.
 | VMI Image Manager 1024 (untested) | PGC commands at C6000h or C6400h | 1024 × 800 or 640 × 480, from its type byte | 8 bits a primary |
 | Matrox PG-641, PG-1024, PG-1281, PG2-1281 (PG Series 1) | LIB Shell commands at C600h or `PG1281` | as the board reports | as the board reports |
 | Verticom M-16 with ROM 2.1 (untested) | its own 68000 program, through the mailbox at BC000h and CGA ports 3D8h and 3DAh | 640 × 480, 16 colours | 4 bits a primary |
-| Verticom M-16E (drawing not yet right) | the same | 640 × 480, 16 colours | 6 bits a primary |
+| Verticom M-16E (the one tried is faulty) | the same | 640 × 480, 16 colours | 6 bits a primary |
 | Verticom M-256E (untested) | the same | 640 × 480, 256 colours | 6 bits a primary |
 
 PGCIMG first looks for a LIB Shell board, then for a Verticom M-series
@@ -70,8 +70,7 @@ reports (640 × 480 to 2048 × 2048).
   from an IBM PGC; Matrox boards get 8-bit `LUTX` colours. A board that is
   neither, with 2 or 6 in its byte at 3FAh, is taken for a VMI Image Manager
   1024, as VMI's driver for AutoCAD does: it gets `LUTX` colours too, and
-  the screen size that byte gives. Nobody has tried PGCIMG on one yet; a
-  `pgcimg -d` log from one would be welcome.
+  the screen size that byte gives. Nobody has tried PGCIMG on one yet.
 - **Verticom M-series boards.** Their ROMs draw nothing themselves:
   Verticom's own software loads a drawing program into the board first
   (`VERT.COM`). PGCIMG doesn't need it. It loads a small 68000 program of
@@ -88,15 +87,14 @@ reports (640 × 480 to 2048 × 2048).
   - **Afterwards** the M-16E and M-256E show their text emulation again if
     they showed it before. The colour table is not put back, and on the
     M-16 the picture stays on the screen.
-  - **On a real M-16E,** 0.1.21 found the board, loaded its program and
-    drew a picture with the right colours, so the mailbox at BC000h and
-    the two CGA port bits are right there. But some 64-line bands of rows
-    landed 64 lines too low, and the screen was not cleared first (see
-    Verticom M-series firmware under [Hardware](hardware.md)). The emulated
-    boards, running the real ROMs, do neither (see [Testing](testing.md)).
-    `pgcimg -d` now tests the board's drawing engine before drawing and
-    logs what it finds; that log, from any of these boards, is what is
-    needed to fix it.
+  - **The only M-16E tried is faulty.** PGCIMG found it, loaded its
+    program and set its colours, so the mailbox at BC000h and the two CGA
+    port bits are right on the M-16E. But bit 6 of its drawing engine's
+    bus is stuck at 1, so every position set on it has bit 3 of x's
+    5-pel group and bit 6 of y set: rows land up to 64 lines low and pels
+    up to 40 to the right, and the engine's fills don't clear the screen.
+    Its own ROM's clear fails the same way. PGCIMG does not work around the
+    fault (see On a real M-16E under [Hardware](hardware.md)).
   - **The M-16 and M-256E are untested.** The M-16's ROM takes another
     format from the M-16E's, so that it is reached the same way is an
     assumption.

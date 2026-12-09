@@ -173,19 +173,16 @@ On real hardware, PGCIMG has so far been tried on a 386:
   takes 24 s (35 s with 0.1.11), 19 s of it sending rows; about 12 s of
   that is the writes themselves, which no program can avoid.
 - **Matrox PG-641 (LIB Shell):** pictures show correctly, and quickly.
+- **Verticom M-16E:** PGCIMG finds the board, loads and runs its program
+  and sets its colours, but the board tried is faulty: bit 6 of its
+  drawing engine's bus is stuck at 1, so pictures land in the wrong places
+  (see On a real M-16E under [Hardware](hardware.md)).
 
-Still to be confirmed:
+Not yet tried on real hardware:
 
-- the Verticom M-16E: 0.1.21 reached it through the mailbox at BC000h and
-  the bits of 3D8h and 3DAh and drew in the right colours, but some bands
-  of rows landed 64 lines low and the clear did nothing (see On a real
-  M-16E under [Hardware](hardware.md)). A `pgcimg -d` log of 0.1.22's
-  engine test should show why;
-- the Verticom M-16 and M-256E: above all the PC's side on the M-16 (see
-  Verticom M-series firmware under [Hardware](hardware.md), which has a
-  DEBUG session to check it);
+- the Verticom M-16 and M-256E;
 - the VMI Image Manager 1024;
 - the other PGC-compatible Matrox boards, and Matrox's `LUTX` colours;
 - the PG2-1281 and the other LIB Shell boards;
-- an XT, where the spacing should never need to rise;
-- the best spacing on other fast PCs.
+- an XT;
+- other fast PCs.
